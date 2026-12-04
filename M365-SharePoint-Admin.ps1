@@ -7,13 +7,29 @@ param(
     [int]$ReadRetryCount = 4,
     [ValidateRange(1, 3)]
     [int]$WriteAttemptCount = 2,
-    [Parameter(Mandatory = $true)]
-    [ValidateNotNullOrEmpty()]
-    [string]$SharePointAdminUrl
+    [string]$SharePointAdminUrl = '',
+    [string]$ProfilePath = '',
+    [switch]$Fresh,
+    [switch]$RefreshCache,
+    [switch]$BulkPreviewOnly
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+if ($ProfilePath -and -not $Fresh) {
+    $profileFile = Get-Item -LiteralPath $ProfilePath -ErrorAction Stop
+    $settings = Import-PowerShellDataFile -LiteralPath $profileFile.FullName
+    foreach ($setting in 'OutputRoot', 'SharePointAdminUrl') {
+        if ($PSBoundParameters.ContainsKey($setting) -or -not $settings.ContainsKey($setting)) { continue }
+        $value = $settings[$setting]
+        if ($value -isnot [string]) { throw "Profile setting '$setting' must be a string." }
+        if ($setting -eq 'OutputRoot' -and $value -and -not [IO.Path]::IsPathRooted($value)) {
+            $value = Join-Path $profileFile.DirectoryName $value
+        }
+        Set-Variable -Name $setting -Value $value
+    }
+}
 
 $resolvedScriptRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($resolvedScriptRoot) -and $MyInvocation.MyCommand.Path) {
@@ -26,8 +42,9 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.1.0'
-$script:Administrator = $env:USERNAME
+$script:ToolVersion = '1.2.0'
+$script:Administrator = 'Unknown'
+$script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
@@ -47,7 +64,7 @@ $script:SharePointSiteCacheSchemaVersion = 2
 $script:SharePointSiteCacheVariableName = 'M365SharePointAdminSiteCacheV300'
 $script:SharePointSiteExactIndex = @{}
 $script:CurrentService = 'SharePoint'
-$script:AuditPath = Join-Path $script:AuditDirectory ('M365-SharePointAdmin-Audit-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
+$script:AuditPath = Join-Path $script:AuditDirectory ('M365-SharePointAdmin-Audit-v2-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
 
 function Initialize-OutputDirectories {
     foreach ($path in @($OutputRoot, $script:AuditDirectory, $script:ExportDirectory)) {
@@ -257,6 +274,9 @@ function Write-AuditRecord {
         TimestampUtc         = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')
         ToolVersion          = $script:ToolVersion
         Administrator        = $script:Administrator
+        WindowsUser          = $env:USERNAME
+        TenantId             = 'Unknown'
+        TenantEndpoint       = $script:SharePointAdminUrl
         Action               = $Action
         TargetType           = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'Type')
         TargetDisplayName    = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'DisplayName')
@@ -286,6 +306,7 @@ function Confirm-Action {
         [Parameter(Mandatory = $true)][ValidateSet('Yes', 'No')][string]$Default
     )
 
+    if ($script:ConnectionContext) { Write-Host $script:ConnectionContext -ForegroundColor Cyan }
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
@@ -408,7 +429,8 @@ function Connect-SharePointService {
         $validationError = Get-ExceptionText $_
         throw ("SharePoint sign-in completed, but the module did not create a usable administration session. Close this PowerShell window, open a fresh Windows PowerShell 5.1 window, and try again. Details: {0}" -f $validationError)
     }
-    Write-Host 'Connected to SharePoint Online.' -ForegroundColor Green
+    $script:ConnectionContext = "SharePoint Online | Admin endpoint: $script:SharePointAdminUrl | Microsoft 365 account: $script:Administrator"
+    Write-Host $script:ConnectionContext -ForegroundColor Green
 
     $script:SharePointConnected = $true
     $script:SharePointStartupError = ''
@@ -482,6 +504,7 @@ function Save-SharePointSiteDirectoryCache {
     Set-Variable -Scope Global -Name $script:SharePointSiteCacheVariableName -Value $Cache -Force
 }
 function Get-PersistentSharePointSiteDirectoryCache {
+    if ($Fresh -or $RefreshCache) { return $null }
     $variable = Get-Variable -Scope Global -Name $script:SharePointSiteCacheVariableName -ErrorAction SilentlyContinue
     if ($variable) {
         return $variable.Value
@@ -1593,6 +1616,10 @@ function Invoke-BulkSharePointAdminChanges {
     $display = @($plans | Select-Object RowNumber, SiteUrl, UserPrincipalName, Action, CurrentState, PlannedChange, Status, Message)
     $display | Format-Table -AutoSize -Wrap | Out-Host
     $preflightPath = Export-BulkSharePointRows -Rows $display -Prefix 'BulkSharePointSiteAdmins-Preflight'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     if (@($plans | Where-Object { $_.Status -eq 'Invalid' }).Count -gt 0) {
         Write-Warning ("No changes were made because preflight found invalid rows. Correct the CSV using: {0}" -f $preflightPath)
         return
@@ -1707,6 +1734,10 @@ function Invoke-BulkSharePointStorageQuotaChanges {
     $display = @($plans | Select-Object RowNumber, SiteUrl, StorageQuotaGB, WarningPercent, CurrentUsageGB, CurrentQuotaGB, PlannedChange, Status, Message)
     $display | Format-Table -AutoSize -Wrap | Out-Host
     $preflightPath = Export-BulkSharePointRows -Rows $display -Prefix 'BulkSharePointStorageQuota-Preflight'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     if (@($plans | Where-Object { $_.Status -eq 'Invalid' }).Count -gt 0) {
         Write-Warning ("No changes were made because preflight found invalid rows. Correct the CSV using: {0}" -f $preflightPath)
         return
@@ -1908,6 +1939,13 @@ function Initialize-StandaloneSharePointSiteDirectory {
 }
 
 function Start-M365SharePointAdmin {
+    if (-not $script:SharePointAdminUrl) {
+        $script:SharePointAdminUrl = (Read-Host 'SharePoint admin URL (Enter to quit)').Trim().TrimEnd('/')
+        if (-not $script:SharePointAdminUrl) { return }
+    }
+    if (-not (Test-SharePointAdminUrl -Url $script:SharePointAdminUrl)) {
+        throw 'Enter a SharePoint admin URL such as https://example-tenant-admin.sharepoint.com.'
+    }
     Initialize-OutputDirectories
     Write-Host ''
     Write-Host ("{0} v{1}" -f $script:ToolName, $script:ToolVersion) -ForegroundColor Cyan

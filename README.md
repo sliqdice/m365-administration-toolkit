@@ -4,7 +4,7 @@ An interactive Windows PowerShell 5.1 toolkit for day-to-day administration of *
 
 The three scripts are standalone. Run each service in its own fresh PowerShell window so its module, sign-in session, and in-memory cache stay separate. The toolkit uses the standard Microsoft service modules and does not require Microsoft Graph or PnP PowerShell.
 
-[Download the latest stable release](https://github.com/sliqdice/m365-administration-toolkit/releases/latest) · [Features](#what-each-tool-does) · [CSV operations](#bulk-csv-operations) · [Troubleshooting](#troubleshooting)
+[Download the latest stable release](https://github.com/sliqdice/m365-administration-toolkit/releases/latest) · [Features](#what-each-tool-does) · [Local profiles](#local-profiles) · [CSV operations](#bulk-csv-operations) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
@@ -29,7 +29,7 @@ If a module is missing, press **Y** to install it for the **current user**, impo
 .\M365-SharePoint-Admin.ps1 -SharePointAdminUrl 'https://example-tenant-admin.sharepoint.com'
 ```
 
-Replace the example SharePoint URL with the exact admin URL for your tenant. Confirm the account and tenant before applying changes. In the menus, **`0`** goes back, cancels, or exits according to context; **`00`** returns to the current service’s main menu where offered.
+Replace the example SharePoint URL with the exact admin URL for your tenant. If you omit the URL and it is not in a profile, the SharePoint tool asks for it. Confirm the account and tenant before applying changes. In the menus, **`0`** goes back, cancels, or exits according to context; **`00`** returns to the current service’s main menu where offered.
 
 ## What each tool does
 
@@ -76,8 +76,25 @@ No tenant URL, email domain, or voice-policy naming convention is built into the
 | Teams `-ApprovedMeetingPolicies` | Provide named policies approved for bulk assignment. |
 | Teams `-DeprecatedMeetingPolicies` | Flag named policies to avoid. Deprecated policies are blocked in bulk imports; the interactive flow warns before continuing. |
 | Teams `-VoicePolicyMapPath` | Load a local CSV mapping of site and route combinations for bulk voice assignments. |
-| SharePoint `-SharePointAdminUrl` | Required. Set the admin endpoint for the intended SharePoint tenant. |
+| SharePoint `-SharePointAdminUrl` | Supply the SharePoint admin endpoint instead of entering it at startup. |
 | All scripts `-OutputRoot` | Write audit logs and exports to a different folder. |
+
+## Local profiles
+
+Copy [`ToolkitProfile-Example.psd1`](ToolkitProfile-Example.psd1) to a file such as `local\work.local.psd1`. Replace the synthetic values with your own, and remove settings you don't need. This is a PowerShell **data file**: the tools read it at startup and never write back to it. Keep it local, and don't put credentials or tokens in it. A single profile can hold settings for all three tools; each reads only the settings it supports.
+
+```powershell
+# Use your saved settings.
+.\M365-Teams-Admin.ps1 -ProfilePath '.\local\work.local.psd1'
+
+# Keep the profile, but fetch the current tenant directories again.
+.\M365-Teams-Admin.ps1 -ProfilePath '.\local\work.local.psd1' -RefreshCache
+
+# Ignore the profile and reload live data for this run. SharePoint asks for its URL.
+.\M365-SharePoint-Admin.ps1 -ProfilePath '.\local\work.local.psd1' -Fresh
+```
+
+Explicit command-line options override profile values. Relative paths **in the profile** are resolved from its folder. `-Fresh` ignores the profile without deleting it, skips reuse of the toolkit’s directory caches, and honors explicit command-line options. It does not sign you out or switch Microsoft 365 accounts; start in a fresh PowerShell window when changing accounts. To reset saved defaults permanently, edit or replace the local file. Running without `-ProfilePath` also skips applying saved defaults.
 
 ## Bulk CSV operations
 
@@ -92,6 +109,14 @@ Use the supplied templates as schemas. Keep their headers, replace all placehold
 1. Start in the correct tenant and select the corresponding bulk import action.
 2. Review the preflight results before confirming. Correct invalid rows and rerun preflight before applying the batch.
 3. Review the result CSV and audit records after execution. A batch is not a transaction: an earlier successful write can remain in place if a later write fails. Check current state before retrying a failed or pending row.
+
+Use `-BulkPreviewOnly` to run an import’s live preflight and export the proposed changes without opening the apply flow. For example:
+
+```powershell
+.\M365-Exchange-Admin.ps1 -BulkPreviewOnly
+```
+
+This switch covers **bulk imports only**, so use the bulk menu for preview work. When ready to apply, rerun the tool without the switch and import the original input CSV. The toolkit runs preflight again using current service data; the preview report is not applied as input.
 
 For **Teams meeting-policy imports**, provide the named policies approved for the batch. Unclassified and deprecated named policies are blocked in bulk.
 
@@ -109,7 +134,8 @@ For **Teams bulk phone and voice assignments**, copy [`TeamsVoicePolicyMap-Examp
 ## Caches, audit logs, and exports
 
 - **Caches:** Exchange recipient, Teams user and policy, and SharePoint site directories are held in memory for the PowerShell window. If you rerun a tool in that window, it may offer to reuse its cache. Use the refresh menus for directory changes made elsewhere. Teams can refresh users and policies separately.
-- **Audit and export paths:** By default, the scripts create `Output\Audit` for dated service-specific audit CSVs and `Output\Exports` for reports and bulk results, alongside the scripts. Use `-OutputRoot` to change the parent path, for example `.\M365-Exchange-Admin.ps1 -OutputRoot 'C:\Admin\ToolkitOutput'`.
+- **Connection identity:** The tools show the tenant ID or SharePoint admin URL on connect and before confirmations. The audit CSV records the Windows username separately from the Microsoft 365 administrator. If the account can't be verified, it is recorded as `Unknown`; this applies to SharePoint and can also occur when reusing a Teams session. Check the account shown by Microsoft at sign-in.
+- **Audit and export paths:** By default, the scripts create `Output\Audit` for dated service-specific audit CSVs and `Output\Exports` for reports and bulk results, alongside the scripts. `*-Audit-v2-*.csv` files contain the new identity fields; older audit files retain their original schema. Use `-OutputRoot` to change the parent path, for example `.\M365-Exchange-Admin.ps1 -OutputRoot 'C:\Admin\ToolkitOutput'`.
 - **Interpreting results:** `PendingPropagation` means the service accepted the write, but the tool did not observe the requested state within its verification window. A OneDrive quota reset is reported as `AcceptedUnverified` because reading the post-reset quota alone does not prove that the tenant default took effect.
 - **Handling output:** Exports can contain tenant identifiers, email addresses, phone numbers, permission assignments, and mail trace details. Store them in an approved location. Keep local profiles, mappings, audit logs, and exports out of source control.
 
@@ -128,6 +154,8 @@ When [reporting an issue](https://github.com/sliqdice/m365-administration-toolki
 ## Validation status
 
 GitHub Actions checks syntax and the missing-module prompt on Windows PowerShell 5.1. It uses a mock installer to test decline, install/import, and installation failure without downloading service modules or signing into Microsoft 365.
+
+The workflow also has an optional Windows job that installs and imports the real Microsoft modules from PowerShell Gallery in separate runners. It checks command availability without connecting to a tenant.
 
 For service validation, see the [release checklist](RELEASE-VALIDATION.md), [Exchange checks](EXCHANGE-TESTING.md), [Teams checks](TEAMS-TESTING.md), and [SharePoint checks](SHAREPOINT-TESTING.md).
 

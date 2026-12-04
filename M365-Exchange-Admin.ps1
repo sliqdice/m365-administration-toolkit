@@ -12,11 +12,29 @@ param(
     [ValidateRange(1000, 100000)]
     [int]$MessageTraceResultLimit = 20000,
     [string]$PreferredCreationDomain = '',
-    [string]$DefaultDistributionGroupOwner = ''
+    [string]$DefaultDistributionGroupOwner = '',
+    [string]$ProfilePath = '',
+    [switch]$Fresh,
+    [switch]$RefreshCache,
+    [switch]$BulkPreviewOnly
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+if ($ProfilePath -and -not $Fresh) {
+    $profileFile = Get-Item -LiteralPath $ProfilePath -ErrorAction Stop
+    $settings = Import-PowerShellDataFile -LiteralPath $profileFile.FullName
+    foreach ($setting in 'OutputRoot', 'PreferredCreationDomain', 'DefaultDistributionGroupOwner') {
+        if ($PSBoundParameters.ContainsKey($setting) -or -not $settings.ContainsKey($setting)) { continue }
+        $value = $settings[$setting]
+        if ($value -isnot [string]) { throw "Profile setting '$setting' must be a string." }
+        if ($setting -eq 'OutputRoot' -and $value -and -not [IO.Path]::IsPathRooted($value)) {
+            $value = Join-Path $profileFile.DirectoryName $value
+        }
+        Set-Variable -Name $setting -Value $value
+    }
+}
 
 $resolvedScriptRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($resolvedScriptRoot) -and $MyInvocation.MyCommand.Path) {
@@ -29,8 +47,9 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.1.0'
-$script:Administrator = $env:USERNAME
+$script:ToolVersion = '1.2.0'
+$script:Administrator = 'Unknown'
+$script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
@@ -68,7 +87,7 @@ $script:MessageTraceBulkDetailLimit = 200
 $script:MessageTraceRequestTimes = New-Object System.Collections.ArrayList
 $script:MessageTraceWizardCancelled = $false
 $script:ReverseDelegationPartialReasons = New-Object System.Collections.ArrayList
-$script:AuditPath = Join-Path $script:AuditDirectory ('M365-ExchangeAdmin-Audit-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
+$script:AuditPath = Join-Path $script:AuditDirectory ('M365-ExchangeAdmin-Audit-v2-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
 
 function Initialize-OutputDirectories {
     foreach ($path in @($OutputRoot, $script:AuditDirectory, $script:ExportDirectory)) {
@@ -347,6 +366,9 @@ function Write-AuditRecord {
         TimestampUtc         = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')
         ToolVersion          = $script:ToolVersion
         Administrator        = $script:Administrator
+        WindowsUser          = $env:USERNAME
+        TenantId             = if ($script:ExchangeTenantId) { $script:ExchangeTenantId } else { 'Unknown' }
+        TenantEndpoint       = ''
         Action               = $Action
         TargetType           = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'Type')
         TargetDisplayName    = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'DisplayName')
@@ -524,15 +546,20 @@ function Connect-ExchangeService {
             }
         }
         catch {
-            # Keep the local username when connection metadata is unavailable.
+            # Connection metadata may be unavailable.
         }
     }
 
+    $script:Administrator = 'Unknown'
     try {
-        $currentConnection = Get-ConnectionInformation -ErrorAction Stop | Where-Object {
+        $currentConnections = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object {
             $isEopSession = Test-BooleanTrue (Get-SafeProperty -InputObject $_ -Name 'IsEopSession' -DefaultValue $false)
-            -not $isEopSession
-        } | Select-Object -First 1
+            $prefix = ConvertTo-PlainString (Get-SafeProperty $_ 'ModulePrefix')
+            -not $isEopSession -and -not $prefix
+        })
+        # Do not attribute writes to an arbitrary account if more than one
+        # unprefixed connection remains in the PowerShell window.
+        $currentConnection = if ($currentConnections.Count -eq 1) { $currentConnections[0] }
         $connectedUser = ConvertTo-PlainString (Get-SafeProperty -InputObject $currentConnection -Name 'UserPrincipalName')
         $connectedTenantId = ConvertTo-PlainString (Get-SafeProperty -InputObject $currentConnection -Name 'TenantID')
         if (-not [string]::IsNullOrWhiteSpace($connectedUser)) {
@@ -547,7 +574,9 @@ function Connect-ExchangeService {
         # is helpful for cache isolation but is not required for Exchange access.
     }
 
-    Write-Host ("Connected to Exchange Online as {0}." -f $script:Administrator) -ForegroundColor Green
+    $tenantLabel = if ($script:ExchangeTenantId) { $script:ExchangeTenantId } else { 'Unknown' }
+    $script:ConnectionContext = "Exchange Online | Tenant: $tenantLabel | Microsoft 365 account: $script:Administrator"
+    Write-Host $script:ConnectionContext -ForegroundColor Green
 }
 function ConvertTo-TargetFromExchangeRecipient {
     param([Parameter(Mandatory = $true)]$Recipient)
@@ -2762,6 +2791,7 @@ function Confirm-Action {
         [Parameter(Mandatory = $true)][ValidateSet('Yes', 'No')][string]$Default
     )
 
+    if ($script:ConnectionContext) { Write-Host $script:ConnectionContext -ForegroundColor Cyan }
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
@@ -7304,6 +7334,10 @@ function Invoke-BulkExchangeGroupMemberImport {
     }
 
     $preflightPath = Show-BulkExchangePreflight -Rows $preflight -Prefix 'ExchangeGroupMembers'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     $failed = @($preflight | Where-Object { $_.Status -eq 'Failed' })
     if ($failed.Count -gt 0) {
         Write-Warning ("Preflight failed for {0} row(s). No Exchange changes were made. Correct the CSV and retry. Review: {1}" -f $failed.Count, $preflightPath)
@@ -7434,6 +7468,10 @@ function Invoke-BulkExchangeGroupOwnerImport {
     }
 
     $preflightPath = Show-BulkExchangePreflight -Rows $preflight -Prefix 'ExchangeGroupOwners'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     $failed = @($preflight | Where-Object { $_.Status -eq 'Failed' })
     if ($failed.Count -gt 0) {
         Write-Warning ("Preflight failed for {0} row(s). No Exchange changes were made. Correct the CSV and retry. Review: {1}" -f $failed.Count, $preflightPath)
@@ -7562,6 +7600,10 @@ function Invoke-BulkExchangeMailboxDelegateImport {
     }
 
     $preflightPath = Show-BulkExchangePreflight -Rows $preflight -Prefix 'ExchangeMailboxDelegates'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     $failed = @($preflight | Where-Object { $_.Status -eq 'Failed' })
     if ($failed.Count -gt 0) {
         Write-Warning ("Preflight failed for {0} row(s). No Exchange changes were made. Correct the CSV and retry. Review: {1}" -f $failed.Count, $preflightPath)
@@ -7774,6 +7816,10 @@ function Invoke-ExchangeAdministrationMenu {
 }
 
 function Initialize-StandaloneExchangeDirectory {
+    if ($Fresh -or $RefreshCache) {
+        Reload-ExchangeRecipientDirectory | Out-Null
+        return $true
+    }
     $cache = Get-PersistentExchangeRecipientDirectoryCache
     $invalidReason = if ($null -eq $cache) {
         'it has not been loaded'

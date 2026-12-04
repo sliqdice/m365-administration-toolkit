@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_real_modules:
+        description: Install and import the real Microsoft service modules from PowerShell Gallery
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,15 +54,15 @@ jobs:
               if (-not $Prompt.StartsWith('Install ') -or -not $Prompt.EndsWith(' [y/N]')) {
                   throw "Unexpected prompt: $Prompt"
               }
-              if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline') { return '' }
-              return 'Y'
+              if ($env:TOOLKIT_SMOKE_CASE -in @('Install', 'Failure')) { return 'Y' }
+              return ''
           }
           function Install-Module {
               [CmdletBinding()]
               param([string]$Name, [string]$Scope)
 
               $global:ToolkitSmokeInstallAttempts++
-              if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline' -or $global:ToolkitSmokeInstallAttempts -ne 1 -or
+              if ($env:TOOLKIT_SMOKE_CASE -notin @('Install', 'Failure') -or $global:ToolkitSmokeInstallAttempts -ne 1 -or
                   $Name -ne $env:TOOLKIT_SMOKE_MODULE -or $Scope -ne 'CurrentUser') {
                   throw "Unexpected installation: $Name ($Scope)."
               }
@@ -73,8 +78,26 @@ jobs:
           if ($env:TOOLKIT_SMOKE_MODULE -eq 'Microsoft.Online.SharePoint.PowerShell') {
               $params.SharePointAdminUrl = 'https://example-tenant-admin.sharepoint.com'
           }
+          if ($env:TOOLKIT_SMOKE_CASE -in @('Profile', 'Override', 'Fresh')) {
+              $params.ProfilePath = Join-Path $env:RUNNER_TEMP 'ToolkitSmokeProfile.psd1'
+              @"
+          @{
+              OutputRoot = 'toolkit-profile-output'
+              SharePointAdminUrl = 'https://profile-tenant-admin.sharepoint.com'
+              ApprovedMeetingPolicies = @('Example Policy')
+          }
+          "@ | Set-Content -LiteralPath $params.ProfilePath -Encoding UTF8
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Profile') {
+                  $params.Remove('OutputRoot')
+                  $params.Remove('SharePointAdminUrl')
+              }
+              elseif ($env:TOOLKIT_SMOKE_CASE -eq 'Fresh') {
+                  $params.ProfilePath = Join-Path $env:RUNNER_TEMP 'must-not-be-read.psd1'
+                  $params.Fresh = $true
+              }
+          }
           & $env:TOOLKIT_SMOKE_SCRIPT @params
-          if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline' -and $global:ToolkitSmokeInstallAttempts -eq 0) {
+          if ($env:TOOLKIT_SMOKE_CASE -notin @('Install', 'Failure') -and $global:ToolkitSmokeInstallAttempts -eq 0) {
               exit $LASTEXITCODE
           }
           throw 'Unexpected end of startup.'
@@ -91,7 +114,7 @@ jobs:
 
               $env:TOOLKIT_SMOKE_SCRIPT = $path
               $env:TOOLKIT_SMOKE_MODULE = $case.Module
-              foreach ($scenario in 'Decline', 'Install', 'Failure') {
+              foreach ($scenario in 'Decline', 'Install', 'Failure', 'Profile', 'Override', 'Fresh') {
                   $env:TOOLKIT_SMOKE_CASE = $scenario
                   $output = & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -File $offlineLauncher
                   $exitCode = $LASTEXITCODE
@@ -109,11 +132,53 @@ jobs:
                           $exitCode -eq 1 -and $text -match 'Simulated installation failure' -and
                               $text -notmatch 'Mock module imported'
                       }
+                      'Profile' {
+                          $expectedRoot = Join-Path $env:RUNNER_TEMP 'toolkit-profile-output'
+                          $exitCode -eq 0 -and $text.Contains($expectedRoot) -and
+                              ($case.Module -ne 'Microsoft.Online.SharePoint.PowerShell' -or $text.Contains('https://profile-tenant-admin.sharepoint.com'))
+                      }
+                      { $_ -in @('Override', 'Fresh') } {
+                          $expectedRoot = Join-Path $env:RUNNER_TEMP 'm365-toolkit-smoke'
+                          $exitCode -eq 0 -and $text.Contains($expectedRoot) -and
+                              -not $text.Contains('toolkit-profile-output') -and -not $text.Contains('https://profile-tenant-admin.sharepoint.com')
+                      }
                   }
                   if (-not $passed) {
                       throw "Unexpected $scenario behavior for $($case.Script) (exit $exitCode)."
                   }
-                  Write-Host "PASS: $($case.Script) ($scenario)"
+              Write-Host "PASS: $($case.Script) ($scenario)"
               }
           }
           exit 0
+
+  real-modules:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_real_modules }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: ExchangeOnlineManagement
+            command: Connect-ExchangeOnline
+          - module: MicrosoftTeams
+            command: Connect-MicrosoftTeams
+          - module: Microsoft.Online.SharePoint.PowerShell
+            command: Connect-SPOService
+    steps:
+      - name: Install and import ${{ matrix.module }}
+        shell: powershell
+        env:
+          SERVICE_MODULE: ${{ matrix.module }}
+          SERVICE_COMMAND: ${{ matrix.command }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
+              Install-PackageProvider -Name NuGet -Scope CurrentUser -Force | Out-Null
+          }
+          Install-Module -Name $env:SERVICE_MODULE -Repository PSGallery -Scope CurrentUser -Force
+          $installed = Get-InstalledModule -Name $env:SERVICE_MODULE
+          Import-Module -Name $installed.InstalledLocation -ErrorAction Stop
+          $command = Get-Command -Name $env:SERVICE_COMMAND -Module $env:SERVICE_MODULE
+          if (-not $command) { throw "The imported module does not provide $env:SERVICE_COMMAND." }
+          Write-Host "Imported $($installed.Name) $($installed.Version) using Windows PowerShell $($PSVersionTable.PSVersion)."

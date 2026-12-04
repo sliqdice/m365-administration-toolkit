@@ -9,11 +9,39 @@ param(
     [int]$WriteAttemptCount = 2,
     [string]$VoicePolicyMapPath = '',
     [string[]]$ApprovedMeetingPolicies = @(),
-    [string[]]$DeprecatedMeetingPolicies = @()
+    [string[]]$DeprecatedMeetingPolicies = @(),
+    [string]$ProfilePath = '',
+    [switch]$Fresh,
+    [switch]$RefreshCache,
+    [switch]$BulkPreviewOnly
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+if ($ProfilePath -and -not $Fresh) {
+    $profileFile = Get-Item -LiteralPath $ProfilePath -ErrorAction Stop
+    $settings = Import-PowerShellDataFile -LiteralPath $profileFile.FullName
+    foreach ($setting in 'OutputRoot', 'VoicePolicyMapPath') {
+        if ($PSBoundParameters.ContainsKey($setting) -or -not $settings.ContainsKey($setting)) { continue }
+        $value = $settings[$setting]
+        if ($value -isnot [string]) { throw "Profile setting '$setting' must be a string." }
+        if ($value -and -not [IO.Path]::IsPathRooted($value)) {
+            $value = Join-Path $profileFile.DirectoryName $value
+        }
+        Set-Variable -Name $setting -Value $value
+    }
+    foreach ($setting in 'ApprovedMeetingPolicies', 'DeprecatedMeetingPolicies') {
+        if ($PSBoundParameters.ContainsKey($setting) -or -not $settings.ContainsKey($setting)) { continue }
+        $values = @($settings[$setting])
+        foreach ($value in $values) {
+            if ($value -isnot [string] -or -not $value.Trim()) {
+                throw "Profile setting '$setting' must contain only non-empty policy names."
+            }
+        }
+        Set-Variable -Name $setting -Value ([string[]]$values)
+    }
+}
 
 $resolvedScriptRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($resolvedScriptRoot) -and $MyInvocation.MyCommand.Path) {
@@ -26,8 +54,9 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.1.0'
-$script:Administrator = $env:USERNAME
+$script:ToolVersion = '1.2.0'
+$script:Administrator = 'Unknown'
+$script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
@@ -60,7 +89,7 @@ $script:TeamsVoiceRouteTypes = @('Local', 'Mobile', 'International', 'National')
 $script:TeamsPhoneNumberTypes = @('DirectRouting', 'CallingPlan', 'OperatorConnect')
 $script:KnownTeamsMeetingPolicies = $ApprovedMeetingPolicies
 $script:DeprecatedTeamsMeetingPolicies = $DeprecatedMeetingPolicies
-$script:AuditPath = Join-Path $script:AuditDirectory ('M365-TeamsAdmin-Audit-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
+$script:AuditPath = Join-Path $script:AuditDirectory ('M365-TeamsAdmin-Audit-v2-{0}.csv' -f (Get-Date -Format 'yyyyMMdd'))
 
 function Initialize-OutputDirectories {
     foreach ($path in @($OutputRoot, $script:AuditDirectory, $script:ExportDirectory)) {
@@ -265,6 +294,9 @@ function Write-AuditRecord {
         TimestampUtc         = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')
         ToolVersion          = $script:ToolVersion
         Administrator        = $script:Administrator
+        WindowsUser          = $env:USERNAME
+        TenantId             = if ($script:TeamsTenantId) { $script:TeamsTenantId } else { 'Unknown' }
+        TenantEndpoint       = ''
         Action               = $Action
         TargetType           = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'Type')
         TargetDisplayName    = ConvertTo-PlainString (Get-SafeProperty -InputObject $Target -Name 'DisplayName')
@@ -294,6 +326,7 @@ function Confirm-Action {
         [Parameter(Mandatory = $true)][ValidateSet('Yes', 'No')][string]$Default
     )
 
+    if ($script:ConnectionContext) { Write-Host $script:ConnectionContext -ForegroundColor Cyan }
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
@@ -416,11 +449,12 @@ function Connect-TeamsService {
 
     if (-not $connected) {
         Write-Host 'Connecting to Microsoft Teams...' -ForegroundColor Cyan
-        $connectParameters = @{ ErrorAction = 'Stop' }
-        if (-not [string]::IsNullOrWhiteSpace($script:Administrator) -and $script:Administrator -match '@') {
-            $connectParameters['AccountId'] = $script:Administrator
+        $connection = Connect-MicrosoftTeams -ErrorAction Stop
+        $account = Get-SafeProperty $connection 'Account'
+        if ($account -isnot [string]) { $account = Get-SafeProperty $account 'Id' }
+        if ($account -is [string] -and $account.Trim()) {
+            $script:Administrator = $account.Trim()
         }
-        Connect-MicrosoftTeams @connectParameters | Out-Null
         Get-CsTenant -ErrorAction Stop | Select-Object -First 1 | Out-Null
         Write-Host 'Connected to Microsoft Teams.' -ForegroundColor Green
     }
@@ -464,6 +498,7 @@ function Save-TeamsPolicyDirectoryCache {
     Set-Variable -Scope Global -Name $script:TeamsPolicyCacheVariableName -Value $Cache -Force
 }
 function Get-PersistentTeamsPolicyDirectoryCache {
+    if ($Fresh -or $RefreshCache -or $script:Administrator -eq 'Unknown') { return $null }
     $variable = Get-Variable -Scope Global -Name $script:TeamsPolicyCacheVariableName -ErrorAction SilentlyContinue
     if ($variable) {
         return $variable.Value
@@ -709,6 +744,7 @@ function Test-TeamsUserDirectoryCache {
     return [string]::IsNullOrWhiteSpace((Get-TeamsUserDirectoryCacheInvalidReason -Cache $Cache))
 }
 function Get-PersistentTeamsUserDirectoryCache {
+    if ($Fresh -or $RefreshCache -or $script:Administrator -eq 'Unknown') { return $null }
     $variable = Get-Variable -Scope Global -Name $script:TeamsUserDirectoryCacheVariableName -ErrorAction SilentlyContinue
     if ($variable) {
         return $variable.Value
@@ -2179,6 +2215,10 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
     }
 
     $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object UserPrincipalName, RequestedPolicy, CurrentDirect, Status, Message) -Prefix 'TeamsMeetingPolicy-BulkPreflight'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     $preflight | Select-Object UserPrincipalName, RequestedPolicy, CurrentDirect, Status, Message | Format-Table -AutoSize | Out-Host
     $failedRows = @($preflight | Where-Object { $_.Status -ne 'Ready' })
     if ($failedRows.Count -gt 0) {
@@ -2333,6 +2373,10 @@ function Invoke-BulkTeamsVoiceAssignment {
             PhoneNumberType   = $phoneType
             Site              = $site
             VoiceRouteType    = $routeInput
+            CurrentLineUri    = if ($target) { Get-SafeProperty $target.Raw 'LineUri' }
+            CurrentDialPlan   = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TenantDialPlan') }
+            CurrentVoiceRoutingPolicy = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'OnlineVoiceRoutingPolicy') }
+            CurrentSbaPolicy  = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsSurvivableBranchAppliancePolicy') }
             TenantDialPlan    = if ($bundle) { $bundle.TenantDialPlan } else { '' }
             VoiceRoutingPolicy = if ($bundle) { $bundle.VoiceRoutingPolicy } else { '' }
             SbaPolicy         = if ($bundle) { $bundle.SbaPolicy } else { '' }
@@ -2343,7 +2387,13 @@ function Invoke-BulkTeamsVoiceAssignment {
         })
     }
 
-    $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object UserPrincipalName, PhoneNumber, PhoneNumberType, Site, VoiceRouteType, TenantDialPlan, VoiceRoutingPolicy, SbaPolicy, Status, Message) -Prefix 'TeamsVoice-BulkPreflight'
+    $reportColumns = @('UserPrincipalName', 'CurrentLineUri', 'PhoneNumber', 'PhoneNumberType', 'Site', 'VoiceRouteType',
+        'CurrentDialPlan', 'TenantDialPlan', 'CurrentVoiceRoutingPolicy', 'VoiceRoutingPolicy', 'CurrentSbaPolicy', 'SbaPolicy', 'Status', 'Message')
+    $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object -Property $reportColumns) -Prefix 'TeamsVoice-BulkPreflight'
+    if ($BulkPreviewOnly) {
+        Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
+        return
+    }
     $preflight | Select-Object UserPrincipalName, PhoneNumber, Site, VoiceRouteType, TenantDialPlan, VoiceRoutingPolicy, SbaPolicy, Status, Message | Format-Table -AutoSize | Out-Host
     $failedRows = @($preflight | Where-Object { $_.Status -ne 'Ready' })
     if ($failedRows.Count -gt 0) {
@@ -2681,6 +2731,10 @@ function Get-CompleteTeamsUserDirectory {
 }
 
 function Initialize-StandaloneTeamsPolicyDirectory {
+    if ($Fresh -or $RefreshCache) {
+        Reload-TeamsPolicyDirectory | Out-Null
+        return $true
+    }
     $cache = Get-PersistentTeamsPolicyDirectoryCache
     $invalidReason = Get-TeamsPolicyDirectoryCacheInvalidReason -Cache $cache
     if ($invalidReason) {
@@ -2793,7 +2847,8 @@ function Start-M365TeamsAdmin {
     if (-not $script:TeamsTenantId) {
         throw 'Could not identify the connected Teams tenant. No administration menu was opened.'
     }
-    Write-Host ("Connected Teams tenant ID: {0}" -f $script:TeamsTenantId)
+    $script:ConnectionContext = "Microsoft Teams | Tenant: $script:TeamsTenantId | Microsoft 365 account: $script:Administrator"
+    Write-Host $script:ConnectionContext -ForegroundColor Green
     if (-not (Initialize-StandaloneTeamsPolicyDirectory)) { return }
     if (-not (Initialize-StandaloneTeamsUserDirectory)) { return }
     Invoke-TeamsAdministrationMenu
