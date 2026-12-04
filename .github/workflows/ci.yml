@@ -158,9 +158,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_context) }}
     runs-on: windows-2022
     timeout-minutes: 15
-    concurrency:
-      group: m365-toolkit-real-module-validation
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       max-parallel: 3
