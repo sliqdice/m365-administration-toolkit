@@ -1,6 +1,6 @@
 # M365 Administration Toolkit
 
-Local preview for Windows PowerShell 5.1. Three standalone tools for Microsoft 365 administrators. Use a fresh PowerShell window for each service and sign in with the least privileges needed for the intended task.
+Three standalone tools for Microsoft 365 administrators, built for Windows PowerShell 5.1. Use a fresh PowerShell window for each service and sign in with the least privileges needed for the intended task.
 
 | Script | Service module |
 | --- | --- |
@@ -37,7 +37,7 @@ Tenant data, admin settings, exports and audit logs should stay out of Git. The 
 
 ## Validation status
 
-This is a review candidate. Before publishing or using it against production, complete the [release validation checklist](RELEASE-VALIDATION.md) and the service-specific checklists in a non-production tenant. Bulk group and voice results distinguish pending propagation from verified completion. A OneDrive quota reset is recorded as accepted but unverified because a subsequent quota read alone cannot prove the reset took effect.
+GitHub Actions checks syntax and offline startup on Windows PowerShell 5.1. The workflow does not exercise Microsoft 365 sign-in or live writes. See the [release validation checklist](RELEASE-VALIDATION.md) and the service-specific checklists for tenant validation. Bulk group and voice results distinguish pending propagation from verified completion. A OneDrive quota reset is recorded as accepted but unverified because a subsequent quota read alone cannot prove the reset took effect.
 
 ## License
 
