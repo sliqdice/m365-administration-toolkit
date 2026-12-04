@@ -204,6 +204,7 @@ jobs:
                   ForEach-Object {
                       $_ | Select-Object -ExpandProperty FullName
                       $_ | Get-Member -Static -MemberType Property | Select-Object -ExpandProperty Name
+                      $_ | Get-Member -MemberType Property | Select-Object -ExpandProperty Name
                   }
               Get-Command -Module Microsoft.TeamsCmdlets.PowerShell.Connect |
                   Select-Object -ExpandProperty Name
