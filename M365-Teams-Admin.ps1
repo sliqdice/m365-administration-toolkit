@@ -26,13 +26,12 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.0.0'
+$script:ToolVersion = '1.1.0'
 $script:Administrator = $env:USERNAME
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
 $script:WriteAttemptCount = $WriteAttemptCount
-$script:MissingModuleInstructionsShown = @{}
 $script:ToolkitSessionStateSchemaVersion = 1
 
 $script:ToolName = 'M365 Microsoft Teams Administration'
@@ -346,10 +345,18 @@ function Initialize-TeamsModule {
             Sort-Object Version -Descending |
             Select-Object -First 1
         if (-not $availableModule) {
-            $script:TeamsAvailable = $false
-            $script:TeamsStartupError = 'MicrosoftTeams is not installed. Install it with: Install-Module MicrosoftTeams -Scope CurrentUser'
-            Write-Warning $script:TeamsStartupError
-            return $null
+            Write-Host 'MicrosoftTeams is not installed.'
+            if (-not (Confirm-Action -Prompt 'Install MicrosoftTeams for the current user and retry startup?' -Default No)) {
+                Write-Host 'Installation declined. Exiting without connecting to Microsoft Teams.'
+                return $null
+            }
+            Install-Module -Name MicrosoftTeams -Scope CurrentUser -ErrorAction Stop | Out-Null
+            $availableModule = Get-Module -ListAvailable -Name MicrosoftTeams |
+                Sort-Object Version -Descending |
+                Select-Object -First 1
+            if (-not $availableModule) {
+                throw 'MicrosoftTeams is still unavailable after installation. Check the module path and restart Windows PowerShell.'
+            }
         }
 
         Write-Host ("Loading MicrosoftTeams {0}..." -f $availableModule.Version) -ForegroundColor Cyan
@@ -2779,7 +2786,7 @@ function Start-M365TeamsAdmin {
     Write-Host ("Audit log: {0}" -f $script:AuditPath)
     Write-Host ''
     Write-Host 'Preparing Microsoft Teams administration...' -ForegroundColor Cyan
-    Initialize-TeamsModule | Out-Null
+    if (-not (Initialize-TeamsModule)) { return }
     if (-not (Connect-TeamsService)) { throw $script:TeamsStartupError }
     $tenant = Get-CsTenant -ErrorAction Stop | Select-Object -First 1
     $script:TeamsTenantId = ConvertTo-PlainString (Get-SafeProperty $tenant 'TenantId')

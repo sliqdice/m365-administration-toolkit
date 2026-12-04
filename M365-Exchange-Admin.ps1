@@ -29,13 +29,12 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.0.0'
+$script:ToolVersion = '1.1.0'
 $script:Administrator = $env:USERNAME
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
 $script:WriteAttemptCount = $WriteAttemptCount
-$script:MissingModuleInstructionsShown = @{}
 $script:ToolkitSessionStateSchemaVersion = 1
 
 $script:ToolName = 'M365 Exchange Online Administration'
@@ -382,7 +381,18 @@ function Initialize-ExchangeModule {
             Sort-Object Version -Descending |
             Select-Object -First 1
         if (-not $availableModule) {
-            throw "ExchangeOnlineManagement is missing.`nInstall it with:`nInstall-Module ExchangeOnlineManagement -Scope CurrentUser"
+            Write-Host 'ExchangeOnlineManagement is not installed.'
+            if (-not (Confirm-Action -Prompt 'Install ExchangeOnlineManagement for the current user and retry startup?' -Default No)) {
+                Write-Host 'Installation declined. Exiting without connecting to Exchange Online.'
+                return $null
+            }
+            Install-Module -Name ExchangeOnlineManagement -Scope CurrentUser -ErrorAction Stop | Out-Null
+            $availableModule = Get-Module -ListAvailable -Name ExchangeOnlineManagement |
+                Sort-Object Version -Descending |
+                Select-Object -First 1
+            if (-not $availableModule) {
+                throw 'ExchangeOnlineManagement is still unavailable after installation. Check the module path and restart Windows PowerShell.'
+            }
         }
 
         Write-Host ("Loading ExchangeOnlineManagement {0}..." -f $availableModule.Version) -ForegroundColor Cyan
@@ -7816,7 +7826,7 @@ function Start-M365ExchangeAdmin {
     Write-Host ("Audit log: {0}" -f $script:AuditPath)
     Write-Host ''
     Write-Host 'Preparing Exchange Online administration...' -ForegroundColor Cyan
-    Initialize-ExchangeModule | Out-Null
+    if (-not (Initialize-ExchangeModule)) { return }
     Connect-ExchangeService
     if (-not (Initialize-StandaloneExchangeDirectory)) { return }
     Invoke-ExchangeAdministrationMenu

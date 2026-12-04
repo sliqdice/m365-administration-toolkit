@@ -41,12 +41,43 @@ jobs:
           if (Get-Module -ListAvailable -Name $env:TOOLKIT_SMOKE_MODULE) {
               throw 'The offline test requires the service module to be absent.'
           }
+          $mockModuleRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          $env:PSModulePath += ";$mockModuleRoot"
+          $global:ToolkitSmokeInstallAttempts = 0
+          function Read-Host {
+              param([string]$Prompt)
+              if (-not $Prompt.StartsWith('Install ') -or -not $Prompt.EndsWith(' [y/N]')) {
+                  throw "Unexpected prompt: $Prompt"
+              }
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline') { return '' }
+              return 'Y'
+          }
+          function Install-Module {
+              [CmdletBinding()]
+              param([string]$Name, [string]$Scope)
+
+              $global:ToolkitSmokeInstallAttempts++
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline' -or $global:ToolkitSmokeInstallAttempts -ne 1 -or
+                  $Name -ne $env:TOOLKIT_SMOKE_MODULE -or $Scope -ne 'CurrentUser') {
+                  throw "Unexpected installation: $Name ($Scope)."
+              }
+              Write-Host 'Mock install: CurrentUser'
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Failure') { throw 'Simulated installation failure.' }
+
+              $moduleDirectory = Join-Path $mockModuleRoot $Name
+              New-Item -Path $moduleDirectory -ItemType Directory -Force | Out-Null
+              $mockModule = Join-Path $moduleDirectory "$Name.psm1"
+              Set-Content -LiteralPath $mockModule -Value "Write-Host 'Mock module imported'" -Encoding UTF8
+          }
           $params = @{ OutputRoot = (Join-Path $env:RUNNER_TEMP 'm365-toolkit-smoke') }
           if ($env:TOOLKIT_SMOKE_MODULE -eq 'Microsoft.Online.SharePoint.PowerShell') {
               $params.SharePointAdminUrl = 'https://example-tenant-admin.sharepoint.com'
           }
           & $env:TOOLKIT_SMOKE_SCRIPT @params
-          exit $LASTEXITCODE
+          if ($env:TOOLKIT_SMOKE_CASE -eq 'Decline' -and $global:ToolkitSmokeInstallAttempts -eq 0) {
+              exit $LASTEXITCODE
+          }
+          throw 'Unexpected end of startup.'
           '@ | Set-Content -LiteralPath $offlineLauncher -Encoding UTF8
 
           foreach ($case in $cases) {
@@ -60,12 +91,29 @@ jobs:
 
               $env:TOOLKIT_SMOKE_SCRIPT = $path
               $env:TOOLKIT_SMOKE_MODULE = $case.Module
-              $output = & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -File $offlineLauncher
-              $exitCode = $LASTEXITCODE
-              $output | Write-Host
-              if ($exitCode -ne 1 -or ($output -join "`n") -notmatch [regex]::Escape("Install-Module $($case.Module)")) {
-                  throw "Unexpected missing-module behavior for $($case.Script) (exit $exitCode)."
+              foreach ($scenario in 'Decline', 'Install', 'Failure') {
+                  $env:TOOLKIT_SMOKE_CASE = $scenario
+                  $output = & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -File $offlineLauncher
+                  $exitCode = $LASTEXITCODE
+                  $output | Write-Host
+                  $text = $output -join "`n"
+                  $passed = switch ($scenario) {
+                      'Decline' { $exitCode -eq 0 -and $text -match 'Installation declined' -and $text -notmatch 'Mock install:' }
+                      'Install' {
+                          # The stub is deliberately missing the service commands:
+                          # startup must reach the command check after importing it.
+                          $exitCode -eq 1 -and $text -match 'Mock install: CurrentUser' -and
+                              $text -match 'Mock module imported' -and $text -match 'does not provide required command'
+                      }
+                      'Failure' {
+                          $exitCode -eq 1 -and $text -match 'Simulated installation failure' -and
+                              $text -notmatch 'Mock module imported'
+                      }
+                  }
+                  if (-not $passed) {
+                      throw "Unexpected $scenario behavior for $($case.Script) (exit $exitCode)."
+                  }
+                  Write-Host "PASS: $($case.Script) ($scenario)"
               }
-              Write-Host "PASS: $($case.Script)"
           }
           exit 0

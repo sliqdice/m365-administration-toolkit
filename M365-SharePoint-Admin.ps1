@@ -26,13 +26,12 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.0.0'
+$script:ToolVersion = '1.1.0'
 $script:Administrator = $env:USERNAME
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
 $script:ExportDirectory = Join-Path $OutputRoot 'Exports'
 $script:ReadRetryCount = $ReadRetryCount
 $script:WriteAttemptCount = $WriteAttemptCount
-$script:MissingModuleInstructionsShown = @{}
 $script:ToolkitSessionStateSchemaVersion = 1
 
 $script:ToolName = 'M365 SharePoint Online Administration'
@@ -281,33 +280,6 @@ function Write-AuditRecord {
 
     $record | Export-Csv -Path $script:AuditPath -NoTypeInformation -Append -Encoding UTF8
 }
-function Show-MissingM365ModuleInstructions {
-    param([Parameter(Mandatory = $true)]$Modules)
-
-    foreach ($moduleInfo in @($Modules)) {
-        $moduleName = ConvertTo-PlainString (Get-SafeProperty $moduleInfo 'Name')
-        $serviceName = ConvertTo-PlainString (Get-SafeProperty $moduleInfo 'Service')
-        $isCore = Test-BooleanTrue (Get-SafeProperty $moduleInfo 'RequiredForStartup' $false)
-
-        Write-Host ''
-        Write-Host 'Required Microsoft 365 module is not installed:' -ForegroundColor Yellow
-        Write-Host $moduleName -ForegroundColor White
-        Write-Host ''
-        Write-Host 'Run this command in Windows PowerShell 5.1:' -ForegroundColor Cyan
-        Write-Host ''
-        Write-Host ("Install-Module {0} -Scope CurrentUser" -f $moduleName) -ForegroundColor White
-        Write-Host ''
-        Write-Host 'Then restart this SharePoint administration script.'
-        Write-Host 'Automatic module installation is intentionally disabled.' -ForegroundColor Gray
-        if ($isCore) {
-            Write-Host ("{0} is required for SharePoint administration startup." -f $serviceName) -ForegroundColor Yellow
-        }
-        else {
-            Write-Host ("{0} administration cannot start until this module is installed." -f $serviceName) -ForegroundColor Yellow
-        }
-        $script:MissingModuleInstructionsShown[$moduleName] = $true
-    }
-}
 function Confirm-Action {
     param(
         [Parameter(Mandatory = $true)][string]$Prompt,
@@ -367,14 +339,18 @@ function Initialize-SharePointModule {
             Sort-Object Version -Descending |
             Select-Object -First 1
         if (-not $availableModule) {
-            $script:SharePointAvailable = $false
-            $script:SharePointStartupError = 'Microsoft.Online.SharePoint.PowerShell is not installed. Installation instructions were shown during startup.'
-            if (-not $script:MissingModuleInstructionsShown.ContainsKey('Microsoft.Online.SharePoint.PowerShell')) {
-                Show-MissingM365ModuleInstructions -Modules @([pscustomobject]@{
-                    Name = 'Microsoft.Online.SharePoint.PowerShell'; Service = 'SharePoint Online'; RequiredForStartup = $false
-                })
+            Write-Host 'Microsoft.Online.SharePoint.PowerShell is not installed.'
+            if (-not (Confirm-Action -Prompt 'Install Microsoft.Online.SharePoint.PowerShell for the current user and retry startup?' -Default No)) {
+                Write-Host 'Installation declined. Exiting without connecting to SharePoint Online.'
+                return $null
             }
-            return $null
+            Install-Module -Name Microsoft.Online.SharePoint.PowerShell -Scope CurrentUser -ErrorAction Stop | Out-Null
+            $availableModule = Get-Module -ListAvailable -Name Microsoft.Online.SharePoint.PowerShell |
+                Sort-Object Version -Descending |
+                Select-Object -First 1
+            if (-not $availableModule) {
+                throw 'Microsoft.Online.SharePoint.PowerShell is still unavailable after installation. Check the module path and restart Windows PowerShell.'
+            }
         }
 
         Write-Host ("Loading Microsoft.Online.SharePoint.PowerShell {0}..." -f $availableModule.Version) -ForegroundColor Cyan
@@ -1940,7 +1916,7 @@ function Start-M365SharePointAdmin {
     Write-Host ("Audit log: {0}" -f $script:AuditPath)
     Write-Host ''
     Write-Host 'Preparing SharePoint Online administration...' -ForegroundColor Cyan
-    Initialize-SharePointModule | Out-Null
+    if (-not (Initialize-SharePointModule)) { return }
     if (-not (Connect-SharePointService)) { throw $script:SharePointStartupError }
     if (-not (Initialize-StandaloneSharePointSiteDirectory)) { return }
     Invoke-SharePointAdministrationMenu

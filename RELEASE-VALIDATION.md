@@ -29,8 +29,8 @@
 - Exchange group member and owner results are sorted by display name and identity.
 - The Exchange creation menu exposes separate distribution-group and mail-enabled security-group workflows.
 - Mail-enabled security-group creation uses `New-DistributionGroup -Type Security` and verifies `MailUniversalSecurityGroup`.
-- Missing modules show a CurrentUser installation command.
-- Modules are not installed automatically.
+- A missing module offers installation in `CurrentUser` scope. Declining or pressing Enter exits before sign-in; accepting installs and imports the module, then retries startup in the same window.
+- If installation fails or the module remains unavailable, startup stops without signing in.
 - No sign-in administrator UPN is hardcoded.
 
 ## Safety

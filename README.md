@@ -10,7 +10,7 @@ The three scripts are standalone. Run each service in its own fresh PowerShell w
 
 1. On Windows, download the stable release ZIP and extract it to a folder where you can write audit logs and exports. The release includes a SHA-256 file; compare its hash with `Get-FileHash -Algorithm SHA256 -LiteralPath '<path-to-zip>'`.
 2. Open **Windows PowerShell 5.1** (`powershell.exe`). Open a separate window for each service you intend to use.
-3. Install only the modules you need. The toolkit selects the highest version it finds installed for that service and does not install modules automatically.
+3. Install only the modules you need. The toolkit uses an already loaded service module or selects the highest installed version. If the module is missing, you can install it when prompted or use the manual command below.
 
    | Script | Module | Installation |
    | --- | --- | --- |
@@ -19,6 +19,8 @@ The three scripts are standalone. Run each service in its own fresh PowerShell w
    | [`M365-SharePoint-Admin.ps1`](M365-SharePoint-Admin.ps1) | `Microsoft.Online.SharePoint.PowerShell` | `Install-Module Microsoft.Online.SharePoint.PowerShell -Scope CurrentUser` |
 
 4. From the extracted folder, run the relevant script and sign in through the service module. Use an account with the permissions required for the operation. The toolkit does not grant roles or override tenant access policies.
+
+If a module is missing, press **Y** to install it for the **current user**, import it in the same PowerShell window, and continue startup. Press **N** or **Enter** to quit without installing or signing in. PowerShell may prompt for package-provider or repository approval. If installation fails, the tool stops and displays the error; use your approved module source and try again.
 
 ```powershell
 # Run only one of these per Windows PowerShell window.
@@ -115,7 +117,7 @@ For **Teams bulk phone and voice assignments**, copy [`TeamsVoicePolicyMap-Examp
 
 | Symptom | What to check |
 | --- | --- |
-| Module missing or a command is unavailable | Confirm you are in Windows PowerShell 5.1, install the service module listed above, and start a fresh window. Note the module version reported at startup. |
+| Module missing or a command is unavailable | Confirm you are in Windows PowerShell 5.1. Accept the install prompt for a missing module, or install it manually from an approved source. If the module loads but lacks a required command, note the reported version and update it in a fresh window. |
 | Teams policy or directory object is missing | Confirm the signed-in tenant, then refresh the relevant policy, user, recipient, or site directory. |
 | SharePoint startup fails | Check that `-SharePointAdminUrl` is the tenant’s admin endpoint, then verify the sign-in account has the needed SharePoint permissions. |
 | CSV import is blocked | Review the preflight result for missing headers, invalid target identities, wrong policy names, or an unmapped site/route. Compare the input against the corresponding template. |
@@ -125,7 +127,7 @@ When [reporting an issue](https://github.com/sliqdice/m365-administration-toolki
 
 ## Validation status
 
-GitHub Actions checks syntax and offline startup on Windows PowerShell 5.1, including the behavior when the service module is missing. It does not exercise Microsoft 365 sign-in or live writes.
+GitHub Actions checks syntax and the missing-module prompt on Windows PowerShell 5.1. It uses a mock installer to test decline, install/import, and installation failure without downloading service modules or signing into Microsoft 365.
 
 For service validation, see the [release checklist](RELEASE-VALIDATION.md), [Exchange checks](EXCHANGE-TESTING.md), [Teams checks](TEAMS-TESTING.md), and [SharePoint checks](SHAREPOINT-TESTING.md).
 
