@@ -1,13 +1,173 @@
-name: CI
-on: [push, workflow_dispatch]
+name: Windows PowerShell validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      test_real_modules:
+        description: Install and import the real Microsoft service modules from PowerShell Gallery
+        type: boolean
+        default: false
+
 permissions:
   contents: read
+
 jobs:
-  inspect:
+  offline-smoke:
     runs-on: windows-2022
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - shell: powershell
-        run: Write-Host "Windows PowerShell $($PSVersionTable.PSVersion)"
+
+      - name: Parse and start each standalone tool offline
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or
+              $PSVersionTable.PSVersion.Major -ne 5 -or
+              $PSVersionTable.PSVersion.Minor -ne 1) {
+              throw "Expected Windows PowerShell 5.1; found $($PSVersionTable.PSVersion)."
+          }
+          Write-Host "Testing Windows PowerShell $($PSVersionTable.PSVersion)"
+
+          $cases = @(
+            @{ Script = 'M365-Exchange-Admin.ps1'; Module = 'ExchangeOnlineManagement' }
+            @{ Script = 'M365-Teams-Admin.ps1'; Module = 'MicrosoftTeams' }
+            @{ Script = 'M365-SharePoint-Admin.ps1'; Module = 'Microsoft.Online.SharePoint.PowerShell' }
+          )
+          $windowsPowerShell = Join-Path $PSHOME 'powershell.exe'
+          $offlineLauncher = Join-Path $env:RUNNER_TEMP 'Start-ToolkitOffline.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          $env:PSModulePath = Join-Path $PSHOME 'Modules'
+          if (Get-Module -ListAvailable -Name $env:TOOLKIT_SMOKE_MODULE) {
+              throw 'The offline test requires the service module to be absent.'
+          }
+          $mockModuleRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          $env:PSModulePath += ";$mockModuleRoot"
+          $global:ToolkitSmokeInstallAttempts = 0
+          function Read-Host {
+              param([string]$Prompt)
+              if (-not $Prompt.StartsWith('Install ') -or -not $Prompt.EndsWith(' [y/N]')) {
+                  throw "Unexpected prompt: $Prompt"
+              }
+              if ($env:TOOLKIT_SMOKE_CASE -in @('Install', 'Failure')) { return 'Y' }
+              return ''
+          }
+          function Install-Module {
+              [CmdletBinding()]
+              param([string]$Name, [string]$Scope)
+
+              $global:ToolkitSmokeInstallAttempts++
+              if ($env:TOOLKIT_SMOKE_CASE -notin @('Install', 'Failure') -or $global:ToolkitSmokeInstallAttempts -ne 1 -or
+                  $Name -ne $env:TOOLKIT_SMOKE_MODULE -or $Scope -ne 'CurrentUser') {
+                  throw "Unexpected installation: $Name ($Scope)."
+              }
+              Write-Host 'Mock install: CurrentUser'
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Failure') { throw 'Simulated installation failure.' }
+
+              $moduleDirectory = Join-Path $mockModuleRoot $Name
+              New-Item -Path $moduleDirectory -ItemType Directory -Force | Out-Null
+              $mockModule = Join-Path $moduleDirectory "$Name.psm1"
+              Set-Content -LiteralPath $mockModule -Value "Write-Host 'Mock module imported'" -Encoding UTF8
+          }
+          $params = @{ OutputRoot = (Join-Path $env:RUNNER_TEMP 'm365-toolkit-smoke') }
+          if ($env:TOOLKIT_SMOKE_MODULE -eq 'Microsoft.Online.SharePoint.PowerShell') {
+              $params.SharePointAdminUrl = 'https://example-tenant-admin.sharepoint.com'
+          }
+          if ($env:TOOLKIT_SMOKE_CASE -in @('Profile', 'Override', 'Fresh')) {
+              $params.ProfilePath = Join-Path $env:RUNNER_TEMP 'ToolkitSmokeProfile.psd1'
+              @"
+          @{
+              OutputRoot = 'toolkit-profile-output'
+              SharePointAdminUrl = 'https://profile-tenant-admin.sharepoint.com'
+              ApprovedMeetingPolicies = @('Example Policy')
+          }
+          "@ | Set-Content -LiteralPath $params.ProfilePath -Encoding UTF8
+              if ($env:TOOLKIT_SMOKE_CASE -eq 'Profile') {
+                  $params.Remove('OutputRoot')
+                  $params.Remove('SharePointAdminUrl')
+              }
+              elseif ($env:TOOLKIT_SMOKE_CASE -eq 'Fresh') {
+                  $params.ProfilePath = Join-Path $env:RUNNER_TEMP 'must-not-be-read.psd1'
+                  $params.Fresh = $true
+              }
+          }
+          & $env:TOOLKIT_SMOKE_SCRIPT @params
+          if ($env:TOOLKIT_SMOKE_CASE -notin @('Install', 'Failure') -and $global:ToolkitSmokeInstallAttempts -eq 0) {
+              exit $LASTEXITCODE
+          }
+          throw 'Unexpected end of startup.'
+          '@ | Set-Content -LiteralPath $offlineLauncher -Encoding UTF8
+
+          foreach ($case in $cases) {
+              $path = Join-Path $PWD.Path $case.Script
+              $tokens = $null
+              $parseErrors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
+              if ($parseErrors.Count -gt 0) {
+                  throw ("{0}: {1}" -f $case.Script, ($parseErrors -join "`n"))
+              }
+
+              $env:TOOLKIT_SMOKE_SCRIPT = $path
+              $env:TOOLKIT_SMOKE_MODULE = $case.Module
+              foreach ($scenario in 'Decline', 'Install', 'Failure', 'Profile', 'Override', 'Fresh') {
+                  $env:TOOLKIT_SMOKE_CASE = $scenario
+                  $output = & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -File $offlineLauncher
+                  $exitCode = $LASTEXITCODE
+                  $output | Write-Host
+                  $text = $output -join "`n"
+                  $passed = switch ($scenario) {
+                      'Decline' { $exitCode -eq 0 -and $text -match 'Installation declined' -and $text -notmatch 'Mock install:' }
+                      'Install' {
+                          # The stub is deliberately missing the service commands:
+                          # startup must reach the command check after importing it.
+                          $exitCode -eq 1 -and $text -match 'Mock install: CurrentUser' -and
+                              $text -match 'Mock module imported' -and $text -match 'does not provide required command'
+                      }
+                      'Failure' {
+                          $exitCode -eq 1 -and $text -match 'Simulated installation failure' -and
+                              $text -notmatch 'Mock module imported'
+                      }
+                      'Profile' {
+                          $expectedRoot = Join-Path $env:RUNNER_TEMP 'toolkit-profile-output'
+                          $exitCode -eq 0 -and $text.Contains($expectedRoot) -and
+                              ($case.Module -ne 'Microsoft.Online.SharePoint.PowerShell' -or $text.Contains('https://profile-tenant-admin.sharepoint.com'))
+                      }
+                      { $_ -in @('Override', 'Fresh') } {
+                          $expectedRoot = Join-Path $env:RUNNER_TEMP 'm365-toolkit-smoke'
+                          $exitCode -eq 0 -and $text.Contains($expectedRoot) -and
+                              -not $text.Contains('toolkit-profile-output') -and -not $text.Contains('https://profile-tenant-admin.sharepoint.com')
+                      }
+                  }
+                  if (-not $passed) {
+                      throw "Unexpected $scenario behavior for $($case.Script) (exit $exitCode)."
+                  }
+              Write-Host "PASS: $($case.Script) ($scenario)"
+              }
+          }
+          exit 0
+
+      - name: Install and import ${{ matrix.module }}
+        shell: powershell
+        env:
+          SERVICE_MODULE: ${{ matrix.module }}
+          SERVICE_COMMAND: ${{ matrix.command }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
+              Install-PackageProvider -Name NuGet -Scope CurrentUser -Force | Out-Null
+          }
+          Install-Module -Name $env:SERVICE_MODULE -Repository PSGallery -Scope CurrentUser -Force
+          $installed = Get-InstalledModule -Name $env:SERVICE_MODULE
+          $available = Get-Module -ListAvailable -Name $env:SERVICE_MODULE |
+              Where-Object { $_.ModuleBase -eq $installed.InstalledLocation } |
+              Select-Object -First 1
+          if (-not $available) { throw "PowerShell could not discover the installed $env:SERVICE_MODULE module." }
+          Import-Module -Name $available.Path -ErrorAction Stop
+          $command = Get-Command -Name $env:SERVICE_COMMAND -Module $env:SERVICE_MODULE
+          if (-not $command) { throw "The imported module does not provide $env:SERVICE_COMMAND." }
+          Write-Host "Imported $($installed.Name) $($installed.Version) using Windows PowerShell $($PSVersionTable.PSVersion)."
