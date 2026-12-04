@@ -1,6 +1,6 @@
 name: Windows PowerShell validation
 
-"on":
+on:
   push:
   pull_request:
   workflow_dispatch:
@@ -9,7 +9,7 @@ name: Windows PowerShell validation
         description: Install and import the real Microsoft service modules from PowerShell Gallery
         type: boolean
         default: false
-      inspect_teams_account_context:
+      inspect_teams_context:
         description: Inspect supported Teams context metadata without sign-in
         type: boolean
         default: false
@@ -156,7 +156,7 @@ jobs:
           exit 0
 
   real-modules:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_account_context) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_context) }}
     runs-on: windows-2022
     timeout-minutes: 15
     concurrency:
