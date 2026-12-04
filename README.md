@@ -81,7 +81,7 @@ No tenant URL, email domain, or voice-policy naming convention is built into the
 
 ## Local profiles
 
-Copy [`ToolkitProfile-Example.psd1`](ToolkitProfile-Example.psd1) to a file such as `local\work.local.psd1`. Replace the synthetic values with your own, and remove settings you don't need. This is a PowerShell **data file**: the tools read it at startup and never write back to it. Keep it local, and don't put credentials or tokens in it. A single profile can hold settings for all three tools; each reads only the settings it supports.
+Copy [`ToolkitProfile-Example.psd1`](ToolkitProfile-Example.psd1) to a file such as `local\work.local.psd1`. Replace the synthetic values with your own, and remove settings you don't need. For example, remove `VoicePolicyMapPath` until you have a real mapping CSV for bulk Teams voice assignments. The tools read this PowerShell **data file** at startup and never write back to it. Keep it local, and don't put credentials or tokens in it. A single profile can hold settings for all three tools; each reads only the settings it supports.
 
 ```powershell
 # Use your saved settings.

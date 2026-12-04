@@ -2140,9 +2140,6 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
     $csvPath = Read-TeamsCsvPath -Purpose 'bulk Teams meeting-policy assignment'
     if (-not $csvPath) { return }
 
-    if (-not (Test-TeamsPolicyDirectoryCache $script:TeamsPolicyCache)) {
-        throw 'The Teams policy directory is unavailable. Reload the Teams policy directory from the Teams administration menu.'
-    }
     $rows = @(Import-Csv -LiteralPath $csvPath)
     if ($rows.Count -eq 0) {
         Write-Warning 'The CSV contains no data rows.'
@@ -2156,6 +2153,7 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
         }
     }
 
+    Reload-TeamsPolicyDirectory | Out-Null
     Write-Host ("Validating {0} bulk meeting-policy row(s) before any writes..." -f $rows.Count) -ForegroundColor Cyan
     $preflight = New-Object System.Collections.Generic.List[object]
     $seenUsers = @{}
@@ -2280,9 +2278,6 @@ function Invoke-BulkTeamsVoiceAssignment {
     $csvPath = Read-TeamsCsvPath -Purpose 'bulk Teams voice assignment'
     if (-not $csvPath) { return }
 
-    if (-not (Test-TeamsPolicyDirectoryCache $script:TeamsPolicyCache)) {
-        throw 'The Teams policy directory is unavailable. Reload the Teams policy directory from the Teams administration menu.'
-    }
     $rows = @(Import-Csv -LiteralPath $csvPath)
     if ($rows.Count -eq 0) {
         Write-Warning 'The CSV contains no data rows.'
@@ -2295,6 +2290,7 @@ function Invoke-BulkTeamsVoiceAssignment {
         }
     }
 
+    Reload-TeamsPolicyDirectory | Out-Null
     Write-Host ("Validating {0} bulk Teams voice row(s) before any writes..." -f $rows.Count) -ForegroundColor Cyan
     Write-Host 'PhoneNumber is optional. When blank, only the three-policy location bundle is applied.'
     $preflight = New-Object System.Collections.Generic.List[object]
@@ -2373,10 +2369,10 @@ function Invoke-BulkTeamsVoiceAssignment {
             PhoneNumberType   = $phoneType
             Site              = $site
             VoiceRouteType    = $routeInput
-            CurrentLineUri    = if ($target) { Get-SafeProperty $target.Raw 'LineUri' }
-            CurrentDialPlan   = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TenantDialPlan') }
-            CurrentVoiceRoutingPolicy = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'OnlineVoiceRoutingPolicy') }
-            CurrentSbaPolicy  = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsSurvivableBranchAppliancePolicy') }
+            CurrentLineUri    = if ($target) { Get-SafeProperty $target.Raw 'LineUri' } else { '' }
+            CurrentDialPlan   = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TenantDialPlan') } else { '' }
+            CurrentVoiceRoutingPolicy = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'OnlineVoiceRoutingPolicy') } else { '' }
+            CurrentSbaPolicy  = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsSurvivableBranchAppliancePolicy') } else { '' }
             TenantDialPlan    = if ($bundle) { $bundle.TenantDialPlan } else { '' }
             VoiceRoutingPolicy = if ($bundle) { $bundle.VoiceRoutingPolicy } else { '' }
             SbaPolicy         = if ($bundle) { $bundle.SbaPolicy } else { '' }
