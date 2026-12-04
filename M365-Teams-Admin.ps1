@@ -421,19 +421,19 @@ function Initialize-TeamsModule {
 }
 function Resolve-TeamsConnectedAccount {
     try {
-        # Teams 8.1.0 exposes this public profile context for both new and reused
-        # sessions. Read only account/tenant metadata; never access token fields.
+        # This is a module implementation detail, not a documented Teams cmdlet.
+        # Read only account and tenant metadata, and fail closed if it changes.
         $provider = [Microsoft.TeamsCmdlets.Powershell.Connect.Models.AzureRmProfileProvider]::Instance
         $profile = Get-SafeProperty $provider 'Profile'
         $context = Get-SafeProperty $profile 'Context'
         $account = Get-SafeProperty $context 'Account'
         $accountId = ConvertTo-PlainString (Get-SafeProperty $account 'Id')
-        $tenantId = ConvertTo-PlainString (Get-SafeProperty $context 'TenantId')
+        $tenantId = (ConvertTo-PlainString (Get-SafeProperty $context 'TenantId')).Trim()
         if (-not $tenantId) {
             $tenant = Get-SafeProperty $context 'Tenant'
-            $tenantId = ConvertTo-PlainString (Get-SafeProperty $tenant 'Id')
+            $tenantId = (ConvertTo-PlainString (Get-SafeProperty $tenant 'Id')).Trim()
         }
-        if ($tenantId -and $script:TeamsTenantId -and $tenantId -ine $script:TeamsTenantId) {
+        if (-not $tenantId -or $tenantId -ine $script:TeamsTenantId) {
             return ''
         }
         return $accountId.Trim()
@@ -566,7 +566,7 @@ function Get-TeamsPolicyDirectoryCacheInvalidReason {
     }
 
     $cachedAccount = ConvertTo-PlainString (Get-SafeProperty $Cache 'Account')
-    if ($script:Administrator -and $script:Administrator.Contains('@')) {
+    if ($script:Administrator -and $script:Administrator -ne 'Unknown') {
         if (-not $cachedAccount) {
             return 'it does not contain the current administrator identity'
         }
@@ -746,7 +746,7 @@ function Get-TeamsUserDirectoryCacheInvalidReason {
     }
 
     $cachedAccount = ConvertTo-PlainString (Get-SafeProperty $Cache 'Account')
-    if ($script:Administrator -and $script:Administrator.Contains('@')) {
+    if ($script:Administrator -and $script:Administrator -ne 'Unknown') {
         if (-not $cachedAccount) {
             return 'it does not contain the current administrator identity'
         }
