@@ -54,7 +54,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.2.0'
+$script:ToolVersion = '1.2.1'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -418,6 +418,29 @@ function Initialize-TeamsModule {
     $script:TeamsModuleChecked = $true
     $script:TeamsAvailable = $true
     return $module
+}
+function Resolve-TeamsConnectedAccount {
+    try {
+        # Teams 8.1.0 exposes this public profile context for both new and reused
+        # sessions. Read only account/tenant metadata; never access token fields.
+        $provider = [Microsoft.TeamsCmdlets.Powershell.Connect.Models.AzureRmProfileProvider]::Instance
+        $profile = Get-SafeProperty $provider 'Profile'
+        $context = Get-SafeProperty $profile 'Context'
+        $account = Get-SafeProperty $context 'Account'
+        $accountId = ConvertTo-PlainString (Get-SafeProperty $account 'Id')
+        $tenantId = ConvertTo-PlainString (Get-SafeProperty $context 'TenantId')
+        if (-not $tenantId) {
+            $tenant = Get-SafeProperty $context 'Tenant'
+            $tenantId = ConvertTo-PlainString (Get-SafeProperty $tenant 'Id')
+        }
+        if ($tenantId -and $script:TeamsTenantId -and $tenantId -ine $script:TeamsTenantId) {
+            return ''
+        }
+        return $accountId.Trim()
+    }
+    catch {
+        return ''
+    }
 }
 function Connect-TeamsService {
     if ($script:TeamsConnected) {
@@ -2842,6 +2865,12 @@ function Start-M365TeamsAdmin {
     $script:TeamsTenantId = ConvertTo-PlainString (Get-SafeProperty $tenant 'TenantId')
     if (-not $script:TeamsTenantId) {
         throw 'Could not identify the connected Teams tenant. No administration menu was opened.'
+    }
+    if ($script:Administrator -eq 'Unknown') {
+        $connectedAccount = Resolve-TeamsConnectedAccount
+        if ($connectedAccount) {
+            $script:Administrator = $connectedAccount
+        }
     }
     $script:ConnectionContext = "Microsoft Teams | Tenant: $script:TeamsTenantId | Microsoft 365 account: $script:Administrator"
     Write-Host $script:ConnectionContext -ForegroundColor Green

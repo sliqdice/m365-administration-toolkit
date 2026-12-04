@@ -173,6 +173,10 @@ jobs:
           - module: Microsoft.Online.SharePoint.PowerShell
             command: Connect-SPOService
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
       - name: Install and import ${{ matrix.module }}
         shell: powershell
         env:
@@ -208,4 +212,20 @@ jobs:
                   }
               Get-Command -Module Microsoft.TeamsCmdlets.PowerShell.Connect |
                   Select-Object -ExpandProperty Name
+
+              $tokens = $null
+              $parseErrors = $null
+              $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+                  (Join-Path $PWD.Path 'M365-Teams-Admin.ps1'), [ref]$tokens, [ref]$parseErrors)
+              if ($parseErrors.Count) { throw ($parseErrors -join "`n") }
+              foreach ($name in 'Get-SafeProperty', 'ConvertTo-PlainString', 'Resolve-TeamsConnectedAccount') {
+                  $node = $ast.EndBlock.Statements | Where-Object {
+                      $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name
+                  }
+                  . ([scriptblock]::Create($node.Extent.Text))
+              }
+              $script:TeamsTenantId = 'offline-no-session'
+              $accountBeforeSignIn = Resolve-TeamsConnectedAccount
+              if ($accountBeforeSignIn) { throw 'Unexpected account before any Teams sign-in.' }
+              Write-Host 'PASS: Teams account metadata lookup returns no account before sign-in.'
           }
