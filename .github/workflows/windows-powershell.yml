@@ -9,6 +9,10 @@ on:
         description: Install and import the real Microsoft service modules from PowerShell Gallery
         type: boolean
         default: false
+      inspect_teams_account_context:
+        description: Inspect supported Teams context metadata without sign-in
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -152,11 +156,15 @@ jobs:
           exit 0
 
   real-modules:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_real_modules }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_account_context) }}
     runs-on: windows-2022
     timeout-minutes: 15
+    concurrency:
+      group: m365-toolkit-real-module-validation
+      cancel-in-progress: false
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
           - module: ExchangeOnlineManagement
@@ -186,3 +194,18 @@ jobs:
           $command = Get-Command -Name $env:SERVICE_COMMAND -Module $env:SERVICE_MODULE
           if (-not $command) { throw "The imported module does not provide $env:SERVICE_COMMAND." }
           Write-Host "Imported $($installed.Name) $($installed.Version) using Windows PowerShell $($PSVersionTable.PSVersion)."
++          if ($env:SERVICE_MODULE -eq 'MicrosoftTeams') {
++              $types = [AppDomain]::CurrentDomain.GetAssemblies() |
++                  Where-Object { $_.GetName().Name -eq 'Microsoft.TeamsCmdlets.PowerShell.Connect' } |
++                  ForEach-Object { $_.GetTypes() }
++              Write-Host 'Teams connection types and public context members (no token values):'
++              $types | Where-Object { $_.Name -in @('PSAzureContext', 'PSAzureAccount', 'ConnectMicrosoftTeams', 'UserContext') } |
++                  Select-Object FullName, IsPublic | Format-Table -AutoSize
++              $types | Where-Object { $_.Name -in @('PSAzureContext', 'PSAzureAccount') } |
++                  ForEach-Object {
++                      $_ | Select-Object -ExpandProperty FullName
++                      $_ | Get-Member -Static -MemberType Property | Select-Object -ExpandProperty Name
++                  }
++              Get-Command -Module Microsoft.TeamsCmdlets.PowerShell.Connect |
++                  Select-Object -ExpandProperty Name
++          }
