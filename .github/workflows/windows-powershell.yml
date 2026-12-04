@@ -3,15 +3,7 @@ name: Windows PowerShell validation
 on:
   push:
   pull_request:
-  workflow_dispatch:
-    inputs:
-      test_real_modules:
-        description: Install and import the real Microsoft service modules from PowerShell Gallery
-        type: boolean
-        default: false
-      inspect_teams_context:
-        type: boolean
-        default: false
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -155,7 +147,7 @@ jobs:
           exit 0
 
   real-modules:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_context) }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2022
     timeout-minutes: 15
     concurrency:
