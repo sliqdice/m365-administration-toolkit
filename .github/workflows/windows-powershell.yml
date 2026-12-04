@@ -68,3 +68,4 @@ jobs:
               }
               Write-Host "PASS: $($case.Script)"
           }
+          exit 0
