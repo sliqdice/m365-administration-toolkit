@@ -1,43 +1,133 @@
 # M365 Administration Toolkit
 
-Three standalone tools for Microsoft 365 administrators, built for Windows PowerShell 5.1. Use a fresh PowerShell window for each service and sign in with the least privileges needed for the intended task.
+An interactive Windows PowerShell 5.1 toolkit for day-to-day administration of **Exchange Online, Microsoft Teams, and SharePoint Online**. Use it to investigate a recipient, user, site, or mail delivery issue; make supported administrative changes; or process a batch from a CSV.
 
-| Script | Service module |
-| --- | --- |
-| `M365-Exchange-Admin.ps1` | `ExchangeOnlineManagement` |
-| `M365-Teams-Admin.ps1` | `MicrosoftTeams` |
-| `M365-SharePoint-Admin.ps1` | `Microsoft.Online.SharePoint.PowerShell` |
+The three scripts are standalone. Run each service in its own fresh PowerShell window so its module, sign-in session, and in-memory cache stay separate. The toolkit uses the standard Microsoft service modules and does not require Microsoft Graph or PnP PowerShell.
 
-Install the relevant module separately. Each script uses the highest installed version of its service module and does not install it automatically.
+[Download the latest stable release](https://github.com/sliqdice/m365-administration-toolkit/releases/latest) · [Features](#what-each-tool-does) · [CSV operations](#bulk-csv-operations) · [Troubleshooting](#troubleshooting)
 
-## Start
+## Quick start
+
+1. On Windows, download the stable release ZIP and extract it to a folder where you can write audit logs and exports. The release includes a SHA-256 file; compare its hash with `Get-FileHash -Algorithm SHA256 -LiteralPath '<path-to-zip>'`.
+2. Open **Windows PowerShell 5.1** (`powershell.exe`). Open a separate window for each service you intend to use.
+3. Install only the modules you need. The toolkit selects the highest version it finds installed for that service and does not install modules automatically.
+
+   | Script | Module | Installation |
+   | --- | --- | --- |
+   | [`M365-Exchange-Admin.ps1`](M365-Exchange-Admin.ps1) | `ExchangeOnlineManagement` | `Install-Module ExchangeOnlineManagement -Scope CurrentUser` |
+   | [`M365-Teams-Admin.ps1`](M365-Teams-Admin.ps1) | `MicrosoftTeams` | `Install-Module MicrosoftTeams -Scope CurrentUser` |
+   | [`M365-SharePoint-Admin.ps1`](M365-SharePoint-Admin.ps1) | `Microsoft.Online.SharePoint.PowerShell` | `Install-Module Microsoft.Online.SharePoint.PowerShell -Scope CurrentUser` |
+
+4. From the extracted folder, run the relevant script and sign in through the service module. Use an account with the permissions required for the operation. The toolkit does not grant roles or override tenant access policies.
 
 ```powershell
-# Run each command separately in a fresh Windows PowerShell 5.1 window.
+# Run only one of these per Windows PowerShell window.
 .\M365-Exchange-Admin.ps1
 .\M365-Teams-Admin.ps1
 .\M365-SharePoint-Admin.ps1 -SharePointAdminUrl 'https://example-tenant-admin.sharepoint.com'
 ```
 
-- **Exchange Online:** Search recipients, inspect delegation and mail flow, or use the supported management and CSV workflows. The creation wizard reads the live accepted domains and lets you select one. Specify `-PreferredCreationDomain` or `-DefaultDistributionGroupOwner` only if you want a local default.
-- **Teams:** Confirm the displayed connected tenant ID. For meeting policies, open a user and select from the tenant policy list. To assign voice policies, open the user’s **Teams phone and voice administration** menu and select **Choose and assign tenant voice policies**. The picker refreshes the tenant directory, lists named dial plans, voice routing and SBA policies separately, and validates the selected policies again before writing. Press **Enter** to leave a setting unchanged or **0** to cancel. There is no location or policy-name guessing.
-- **SharePoint Online:** Supply the exact SharePoint admin URL for the tenant you intend to manage. The toolkit connects to that endpoint before opening the site and OneDrive administration menu.
+Replace the example SharePoint URL with the exact admin URL for your tenant. Confirm the account and tenant before applying changes. In the menus, **`0`** goes back, cancels, or exits according to context; **`00`** returns to the current service’s main menu where offered.
 
-## Bulk assignments
+## What each tool does
 
-Use the CSV templates as schemas. For bulk Teams meeting policy changes, supply tenant-approved named policies with `-ApprovedMeetingPolicies`; unclassified or deprecated policies are blocked from bulk assignment. Use `-DeprecatedMeetingPolicies` to flag policies in the interactive selector.
+### Exchange Online
 
-For bulk Teams voice actions using `Site` and `VoiceRouteType`, copy `TeamsVoicePolicyMap-Example.csv` into `local/` and replace the example names with your own policy names, one row per site/route combination. Supply the file using `-VoicePolicyMapPath`, for example:
+- **Recipient search and inspection:** Find user or shared mailboxes, distribution groups, mail-enabled security groups, mail users, and mail contacts. Inspect supported recipient properties, permissions, addresses, and group membership; export results to CSV.
+- **Mailbox administration:** Manage supported Full Access, Send As, Send on Behalf, and primary-calendar permissions. Manage shared-mailbox sent-item copy settings and search for direct access assignments.
+- **Groups and addressing:** Manage group members, owners, and sender access. Update supported SMTP or X500 addresses and address-list visibility on eligible objects. Some writes are blocked for recipients managed on-premises.
+- **Recipient creation:** Create cloud-managed shared mailboxes, distribution groups, and mail-enabled security groups.
+- **Mail troubleshooting:** Run Message Trace V2 and export summaries or delivery details. Inspect accepted and remote domains, connectors, transport rules, organization transport settings, and DKIM signing configuration. The mail-flow diagnostics menu is for inspection and export.
+
+**Example: create a shared mailbox.** Select **Create an Exchange recipient → Create shared mailbox**. Enter the part of the address before `@`. The toolkit calls `Get-AcceptedDomain` in the connected tenant and shows the complete addresses you can choose. Exchange’s default domain appears first, but the wizard still requires a selection unless you supply a matching `-PreferredCreationDomain`. The selected address is used as the new mailbox’s primary SMTP address.
+
+**Example: check delivery.** Select **Message trace**, search by sender or recipient, then open delivery details for the matching message. The installed Exchange module must expose `Get-MessageTraceV2` and `Get-MessageTraceDetailV2` for these functions.
+
+### Microsoft Teams
+
+- **User search:** Search by name, UPN, alias, SIP address, object ID, or assigned phone number. The user directory is indexed in memory for fast lookups; selected-user configuration is read from Teams.
+- **Meeting policy:** Inspect direct and effective policy information, assign a named policy, or select **Global / Org-wide default** to remove the direct assignment. Removing the direct assignment does not remove a policy assigned through a group.
+- **Phone and voice:** Assign, change, or remove supported phone-number assignments. Review the user’s dial plan, voice-routing policy, and Survivable Branch Appliance (SBA) policy. Choose named tenant policies individually or combine the selection with a phone-number assignment.
+- **Reporting and bulk operations:** Export meeting-policy assignments, optionally including effective policy and source. Import meeting and phone/voice assignments from CSV.
+
+**Example: choose a meeting policy.** Select **Manage a Teams user by identity or phone number → Manage Teams meeting policy**. The list comes from the tenant’s policy directory. Before assigning a named policy, the toolkit checks it again with `Get-CsTeamsMeetingPolicy`. If a new policy is missing from the picker, refresh the policy directory.
+
+**Example: assign a voice routing policy and keep everything else.** Open **Manage Teams phone and voice configuration → Choose and assign tenant voice policies**. The wizard refreshes the tenant policy directory. Press **Enter** at the dial-plan and SBA prompts to leave them unchanged, select the routing policy, and review the proposed change before confirming. No local policy map is required for this interactive workflow.
+
+### SharePoint Online and OneDrive
+
+- **Site discovery:** Search SharePoint and OneDrive sites by URL or by a text fragment. Open the site inspector for more detail or export the cached site inventory.
+- **Site administration:** View, export, add, and remove site collection administrators. Use a complete UPN or email address for an administrator change.
+- **Storage and access:** View storage usage, manage supported manual quotas and site lock states, and request a supported OneDrive quota reset.
+- **Reporting and bulk operations:** View tenant configuration, export live site-sharing configuration, and import site-administrator or storage-quota changes from CSV.
+
+**Example: export site information.** Use **Manage a SharePoint or OneDrive site** for one site’s inspector. Use **SharePoint reports and tenant configuration** to export cached inventory or request a live site-sharing report. The cached inventory is a snapshot; refresh it before relying on it for recent changes.
+
+## Tenant-specific options
+
+No tenant URL, email domain, or voice-policy naming convention is built into the tools. Supply local settings where needed:
+
+| Option | When to use it |
+| --- | --- |
+| Exchange `-PreferredCreationDomain` | Preselect a domain in the creation wizard when it exists in the connected tenant’s accepted domains. |
+| Exchange `-DefaultDistributionGroupOwner` | Pre-fill the owner prompt for group creation with a principal from your tenant. |
+| Teams `-ApprovedMeetingPolicies` | Provide named policies approved for bulk assignment. |
+| Teams `-DeprecatedMeetingPolicies` | Flag named policies to avoid. Deprecated policies are blocked in bulk imports; the interactive flow warns before continuing. |
+| Teams `-VoicePolicyMapPath` | Load a local CSV mapping of site and route combinations for bulk voice assignments. |
+| SharePoint `-SharePointAdminUrl` | Required. Set the admin endpoint for the intended SharePoint tenant. |
+| All scripts `-OutputRoot` | Write audit logs and exports to a different folder. |
+
+## Bulk CSV operations
+
+Use the supplied templates as schemas. Keep their headers, replace all placeholder data, and store working copies outside Git.
+
+| Service | Templates |
+| --- | --- |
+| Exchange | [Group members](ExchangeGroupMembers-Bulk-Template.csv), [group owners](ExchangeGroupOwners-Bulk-Template.csv), [mailbox delegates](ExchangeMailboxDelegates-Bulk-Template.csv) |
+| Teams | [Meeting policies](TeamsMeetingPolicy-Bulk-Template.csv), [phone and voice assignments](TeamsVoice-Bulk-Template.csv) |
+| SharePoint | [Site administrators](SharePointSiteAdmins-Bulk-Template.csv), [storage quotas](SharePointStorageQuota-Bulk-Template.csv) |
+
+1. Start in the correct tenant and select the corresponding bulk import action.
+2. Review the preflight results before confirming. Correct invalid rows and rerun preflight before applying the batch.
+3. Review the result CSV and audit records after execution. A batch is not a transaction: an earlier successful write can remain in place if a later write fails. Check current state before retrying a failed or pending row.
+
+For **Teams meeting-policy imports**, provide the named policies approved for the batch. Unclassified and deprecated named policies are blocked in bulk.
+
+```powershell
+# Replace these names with policies from your tenant.
+.\M365-Teams-Admin.ps1 -ApprovedMeetingPolicies 'Example Staff Meetings','Example Restricted Meetings'
+```
+
+For **Teams bulk phone and voice assignments**, copy [`TeamsVoicePolicyMap-Example.csv`](TeamsVoicePolicyMap-Example.csv) to a local file. Add one row per `Site` and `VoiceRouteType` combination with the exact tenant dial plan, voice-routing policy, and SBA policy. The map describes your organization’s policy combinations; the toolkit cannot infer those relationships from names alone. Leave `PhoneNumber` blank in the import CSV for a policy-only row.
 
 ```powershell
 .\M365-Teams-Admin.ps1 -VoicePolicyMapPath '.\local\TeamsVoicePolicyMap.csv'
 ```
 
-Tenant data, admin settings, exports and audit logs should stay out of Git. The default output path is `Output/` alongside the scripts. Use `-OutputRoot` to put it in another approved location.
+## Caches, audit logs, and exports
+
+- **Caches:** Exchange recipient, Teams user and policy, and SharePoint site directories are held in memory for the PowerShell window. If you rerun a tool in that window, it may offer to reuse its cache. Use the refresh menus for directory changes made elsewhere. Teams can refresh users and policies separately.
+- **Audit and export paths:** By default, the scripts create `Output\Audit` for dated service-specific audit CSVs and `Output\Exports` for reports and bulk results, alongside the scripts. Use `-OutputRoot` to change the parent path, for example `.\M365-Exchange-Admin.ps1 -OutputRoot 'C:\Admin\ToolkitOutput'`.
+- **Interpreting results:** `PendingPropagation` means the service accepted the write, but the tool did not observe the requested state within its verification window. A OneDrive quota reset is reported as `AcceptedUnverified` because reading the post-reset quota alone does not prove that the tenant default took effect.
+- **Handling output:** Exports can contain tenant identifiers, email addresses, phone numbers, permission assignments, and mail trace details. Store them in an approved location. Keep local profiles, mappings, audit logs, and exports out of source control.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Module missing or a command is unavailable | Confirm you are in Windows PowerShell 5.1, install the service module listed above, and start a fresh window. Note the module version reported at startup. |
+| Teams policy or directory object is missing | Confirm the signed-in tenant, then refresh the relevant policy, user, recipient, or site directory. |
+| SharePoint startup fails | Check that `-SharePointAdminUrl` is the tenant’s admin endpoint, then verify the sign-in account has the needed SharePoint permissions. |
+| CSV import is blocked | Review the preflight result for missing headers, invalid target identities, wrong policy names, or an unmapped site/route. Compare the input against the corresponding template. |
+| A write is still pending | Check the object in the service and review the audit or result CSV before resubmitting the change. |
+
+When [reporting an issue](https://github.com/sliqdice/m365-administration-toolkit/issues), include the toolkit version, script name, Windows PowerShell and service-module versions, menu path, expected behavior, and exact error text with sensitive values removed.
 
 ## Validation status
 
-GitHub Actions checks syntax and offline startup on Windows PowerShell 5.1. The workflow does not exercise Microsoft 365 sign-in or live writes. See the [release validation checklist](RELEASE-VALIDATION.md) and the service-specific checklists for tenant validation. Bulk group and voice results distinguish pending propagation from verified completion. A OneDrive quota reset is recorded as accepted but unverified because a subsequent quota read alone cannot prove the reset took effect.
+GitHub Actions checks syntax and offline startup on Windows PowerShell 5.1, including the behavior when the service module is missing. It does not exercise Microsoft 365 sign-in or live writes.
+
+For service validation, see the [release checklist](RELEASE-VALIDATION.md), [Exchange checks](EXCHANGE-TESTING.md), [Teams checks](TEAMS-TESTING.md), and [SharePoint checks](SHAREPOINT-TESTING.md).
 
 ## License
 
