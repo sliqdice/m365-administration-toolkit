@@ -178,7 +178,11 @@ jobs:
           }
           Install-Module -Name $env:SERVICE_MODULE -Repository PSGallery -Scope CurrentUser -Force
           $installed = Get-InstalledModule -Name $env:SERVICE_MODULE
-          Import-Module -Name $installed.InstalledLocation -ErrorAction Stop
+          $available = Get-Module -ListAvailable -Name $env:SERVICE_MODULE |
+              Where-Object { $_.ModuleBase -eq $installed.InstalledLocation } |
+              Select-Object -First 1
+          if (-not $available) { throw "PowerShell could not discover the installed $env:SERVICE_MODULE module." }
+          Import-Module -Name $available.Path -ErrorAction Stop
           $command = Get-Command -Name $env:SERVICE_COMMAND -Module $env:SERVICE_MODULE
           if (-not $command) { throw "The imported module does not provide $env:SERVICE_COMMAND." }
           Write-Host "Imported $($installed.Name) $($installed.Version) using Windows PowerShell $($PSVersionTable.PSVersion)."
