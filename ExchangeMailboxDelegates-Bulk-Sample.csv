@@ -1,0 +1,4 @@
+TargetMailbox,UserIdentity,Action,FullAccess,SendAs,SendOnBehalf,AutoMapping
+replace-shared@example.invalid,replace-user1@example.invalid,Add,True,True,False,True
+replace-shared@example.invalid,replace-user2@example.invalid,Add,False,False,True,False
+replace-user-mailbox@example.invalid,replace-user3@example.invalid,Remove,True,True,False,False

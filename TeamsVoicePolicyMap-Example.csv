@@ -1,0 +1,3 @@
+Site,VoiceRouteType,TenantDialPlan,VoiceRoutingPolicy,SbaPolicy
+EXAMPLE-OFFICE,Local,Example Dial Plan,Example Local Routing,Example SBA
+EXAMPLE-OFFICE,National,Example Dial Plan,Example National Routing,Example SBA

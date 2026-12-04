@@ -1,0 +1,4 @@
+TargetGroup,MemberIdentity,Action
+replace-parent-group@example.invalid,replace-user1@example.invalid,Add
+replace-parent-group@example.invalid,replace-child-group@example.invalid,Add
+replace-parent-group@example.invalid,replace-user2@example.invalid,Remove

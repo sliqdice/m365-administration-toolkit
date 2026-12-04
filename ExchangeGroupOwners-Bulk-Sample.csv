@@ -1,0 +1,3 @@
+TargetGroup,OwnerIdentity,Action
+replace-group@example.invalid,replace-owner1@example.invalid,Add
+replace-group@example.invalid,replace-owner2@example.invalid,Remove

@@ -1,0 +1,3 @@
+SiteUrl,UserPrincipalName,Action
+https://contoso.sharepoint.com/sites/ProjectAlpha,administrator1@example.invalid,Add
+https://contoso.sharepoint.com/sites/ProjectAlpha,administrator2@example.invalid,Remove

@@ -1,0 +1,6 @@
+/Output/
+/local/
+*.local.csv
+*.local.psd1
+*.local.ps1
+*.zip
