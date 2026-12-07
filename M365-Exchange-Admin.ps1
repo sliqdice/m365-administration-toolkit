@@ -6650,6 +6650,7 @@ function Get-ExchangeEffectiveGroupMembers {
         }
         $displayName = ConvertTo-PlainString (Get-SafeProperty $recipient 'DisplayName')
         if (-not $displayName) { $displayName = $identity }
+        $nativeIdentity = (ConvertTo-PlainString (Get-SafeProperty $recipient 'Identity')).Trim()
         $label = if ($identity) { $identity } elseif ($displayName) { $displayName } else { '(unknown recipient)' }
         if ($null -eq $node.Parent) {
             $rootName = $displayName
@@ -6760,7 +6761,10 @@ function Get-ExchangeEffectiveGroupMembers {
         $entryKeys = New-Object System.Collections.Generic.List[string]
         if ($objectId) { $entryKeys.Add((('{0}|id|{1}' -f $delivery, $objectId)).ToLowerInvariant()) }
         if ($smtpAddress) { $entryKeys.Add((('{0}|smtp|{1}' -f $delivery, $smtpAddress)).ToLowerInvariant()) }
-        if ($identity) { $entryKeys.Add((('{0}|identity|{1}' -f $delivery, $identity)).ToLowerInvariant()) }
+        # The native Exchange Identity survives projections that replace the
+        # primary SMTP address; fall back to the computed identity when absent.
+        $identityKeyValue = if ($nativeIdentity) { $nativeIdentity } else { $identity }
+        if ($identityKeyValue) { $entryKeys.Add((('{0}|identity|{1}' -f $delivery, $identityKeyValue)).ToLowerInvariant()) }
 
         $row = [pscustomobject][ordered]@{
             RootGroup          = $rootName
@@ -6813,10 +6817,12 @@ function Get-ExchangeEffectiveGroupMembers {
         $consolidated = New-Object System.Collections.Generic.List[object]
         foreach ($group in $grouped.Values) {
             $representative = $members[$group[0]]
-            foreach ($index in $group) {
-                if ($members[$index].PrimarySmtpAddress) {
-                    $representative = $members[$index]
-                    break
+            if (-not $representative.PrimarySmtpAddress) {
+                foreach ($index in $group) {
+                    if ($members[$index].PrimarySmtpAddress) {
+                        $representative.PrimarySmtpAddress = $members[$index].PrimarySmtpAddress
+                        break
+                    }
                 }
             }
             $representative.PathCount = $group.Count
