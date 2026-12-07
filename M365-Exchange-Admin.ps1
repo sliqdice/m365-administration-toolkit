@@ -6601,7 +6601,8 @@ function Get-ExchangeEffectiveGroupMembers {
     $queue.Enqueue([pscustomobject]@{ Recipient = $RootGroup; Parent = $null; ReaderOnly = $false; Key = ''; Path = ''; Depth = 0 })
     $members = New-Object System.Collections.Generic.List[object]
     $logRows = New-Object System.Collections.Generic.List[object]
-    $memberIndex = @{}
+    $memberByObjectId = @{}
+    $memberBySmtp = @{}
     $groupReads = @{}
     $stats = [pscustomobject]@{
         UniqueRecipients = 0
@@ -6616,13 +6617,19 @@ function Get-ExchangeEffectiveGroupMembers {
         Duration         = [timespan]::Zero
         Truncated        = $false
     }
-    $nodesVisited = 0
+    # Reader-only rows are output, not traversal. They must not consume the
+    # delivery-node budget and starve groups that still need expansion.
+    $deliveryVisited = 0
+    $deliveryQueued = 1
     $rootName = ''
     $rootIdentity = ''
 
     while ($queue.Count -gt 0) {
         $node = $queue.Dequeue()
-        $nodesVisited++
+        if (-not $node.ReaderOnly) {
+            $deliveryVisited++
+            $deliveryQueued--
+        }
         $recipient = $node.Recipient
         $type = ConvertTo-PlainString (Get-SafeProperty $recipient 'RecipientTypeDetails')
         $baseType = ConvertTo-PlainString (Get-SafeProperty $recipient 'RecipientType')
@@ -6683,7 +6690,7 @@ function Get-ExchangeEffectiveGroupMembers {
             Status          = 'Success'
             Message         = ''
         }
-        if (-not $node.Key -or -not $type -or (-not $isGroup -and -not $node.ReaderOnly -and -not $smtpAddress -and -not $isExternal)) {
+        if (-not $node.Key -or -not $type -or (-not $isGroup -and -not $node.ReaderOnly -and -not $smtpAddress -and -not $isExternal -and $type -notlike 'Remote*')) {
             $stats.UnsupportedNodes++
             $logRow.Status = 'Unsupported'
             $logRow.Message = 'The node has no usable identity, recipient type, or delivery address.'
@@ -6705,14 +6712,17 @@ function Get-ExchangeEffectiveGroupMembers {
                 continue
             }
 
-            $stats.GroupsTraversed++
-            if (-not $isUnified -and (($nodesVisited + $queue.Count) -ge $script:NestedGroupTraversalLimit)) {
-                $stats.Truncated = $true
-                $logRow.Status = 'Truncated'
-                $logRow.Message = 'Expansion skipped because the traversal limit was reached before this group was processed.'
-                $logRows.Add($logRow)
-                continue
+            if (-not $isUnified -and (($deliveryVisited + $deliveryQueued) -ge $script:NestedGroupTraversalLimit)) {
+                $cachedExpansion = if ($groupReads.ContainsKey($node.Key)) { $groupReads[$node.Key] } else { $null }
+                if ($null -eq $cachedExpansion -or $cachedExpansion.Members.Count -gt 0) {
+                    $stats.Truncated = $true
+                    $logRow.Status = 'Truncated'
+                    $logRow.Message = 'Expansion skipped because the traversal limit was reached before this group was processed.'
+                    $logRows.Add($logRow)
+                    continue
+                }
             }
+            $stats.GroupsTraversed++
             # Keep live reads only for this report. Replay the same results
             # for additional paths, including a single preview per DDG.
             if (-not $groupReads.ContainsKey($node.Key)) {
@@ -6729,11 +6739,16 @@ function Get-ExchangeEffectiveGroupMembers {
 
             if (-not $isUnified -or $IncludeReaders) {
                 foreach ($child in $expansion.Members) {
-                    if (($nodesVisited + $queue.Count) -ge $script:NestedGroupTraversalLimit) {
+                    if ($isUnified) {
+                        $queue.Enqueue([pscustomobject]@{ Recipient = $child; Parent = $node; ReaderOnly = $true; Key = ''; Path = ''; Depth = 0 })
+                        continue
+                    }
+                    if (($deliveryVisited + $deliveryQueued) -ge $script:NestedGroupTraversalLimit) {
                         $stats.Truncated = $true
                         break
                     }
-                    $queue.Enqueue([pscustomobject]@{ Recipient = $child; Parent = $node; ReaderOnly = $isUnified; Key = ''; Path = ''; Depth = 0 })
+                    $queue.Enqueue([pscustomobject]@{ Recipient = $child; Parent = $node; ReaderOnly = $false; Key = ''; Path = ''; Depth = 0 })
+                    $deliveryQueued++
                 }
             }
             if (-not $isUnified) { continue }
@@ -6741,10 +6756,20 @@ function Get-ExchangeEffectiveGroupMembers {
 
         # Reader-only access is a separate reporting class. It must not mask
         # a genuine delivery path for a member who is also on a distribution list.
-        $memberKey = '{0}|{1}' -f $delivery, $node.Key
-        if ($memberIndex.ContainsKey($memberKey)) {
-            $memberIndex[$memberKey].PathCount++
+        $identityKey = if ($objectId) { '{0}|{1}' -f $delivery, $objectId } else { '' }
+        $smtpKey = if ($smtpAddress) { '{0}|{1}' -f $delivery, $smtpAddress } else { '' }
+        $existingRow = $null
+        if ($identityKey -and $memberByObjectId.ContainsKey($identityKey)) {
+            $existingRow = $memberByObjectId[$identityKey]
+        }
+        elseif ($smtpKey -and $memberBySmtp.ContainsKey($smtpKey)) {
+            $existingRow = $memberBySmtp[$smtpKey]
+        }
+        if ($null -ne $existingRow) {
+            $existingRow.PathCount++
             $stats.DuplicatePaths++
+            if ($identityKey) { $memberByObjectId[$identityKey] = $existingRow }
+            if ($smtpKey) { $memberBySmtp[$smtpKey] = $existingRow }
             continue
         }
 
@@ -6762,7 +6787,8 @@ function Get-ExchangeEffectiveGroupMembers {
             PathCount          = 1
             Status             = $logRow.Status
         }
-        $memberIndex[$memberKey] = $row
+        if ($identityKey) { $memberByObjectId[$identityKey] = $row }
+        if ($smtpKey) { $memberBySmtp[$smtpKey] = $row }
         $members.Add($row)
         if ($node.ReaderOnly) { $stats.ReaderCount++ }
         else {
