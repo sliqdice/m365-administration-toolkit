@@ -6528,7 +6528,7 @@ function Get-ExchangeGroupNodeMembers {
 
     try {
         switch ($Type) {
-            { Test-StaticMailEnabledGroupType -RecipientType $_ } {
+            { $_ -in @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup', 'MailNonUniversalGroup', 'RoomList') } {
                 $result.ExpansionMethod = 'StaticMembership'
                 $result.Members = @(Invoke-ReadWithRetry -Operation "Read members of $Identity" -ScriptBlock {
                     @(Get-DistributionGroupMember -Identity $Identity -ResultSize Unlimited -ErrorAction Stop)
@@ -6661,10 +6661,12 @@ function Get-ExchangeEffectiveGroupMembers {
         $stats.MaxDepth = [Math]::Max($stats.MaxDepth, $node.Depth)
 
         $isUnified = $type -eq 'GroupMailbox' -and -not $node.ReaderOnly
-        $isGroup = -not $node.ReaderOnly -and ($type -match 'Group|^RoomList$' -or $baseType -match 'Group')
+        $groupTypes = @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup', 'MailNonUniversalGroup', 'RoomList', 'DynamicDistributionGroup', 'GroupMailbox')
+        $isGroup = -not $node.ReaderOnly -and ($type -in $groupTypes -or $baseType -in $groupTypes)
         $delivery = if ($node.ReaderOnly) { 'ReaderOnly' } elseif ($isUnified) { 'GroupMailbox' } else { 'Recipient' }
         $externalAddress = (ConvertTo-PlainString (Get-SafeProperty $recipient 'ExternalEmailAddress')).Trim()
-        $isExternal = [bool]$externalAddress -or $type -in @('MailContact', 'MailUser', 'GuestMailUser', 'RemoteUserMailbox')
+        # Remote mailboxes are on-premises mailboxes in the same organization, not external recipients.
+        $isExternal = [bool]$externalAddress -or $type -in @('MailContact', 'MailUser', 'GuestMailUser')
         $logRow = [pscustomobject][ordered]@{
             Group           = $displayName
             Identity        = $identity
@@ -6804,7 +6806,7 @@ function Show-ExchangeEffectiveGroupMembers {
     $stats = $Result.Stats
     Write-Host ''
     Write-Host ("Effective group recipients: {0} <{1}>" -f $Result.RootGroup, $Result.RootIdentity) -ForegroundColor Cyan
-    Write-Host ("Unique delivery recipients: {0:N0} | External: {1:N0} | Reader-only rows: {2:N0}" -f $stats.UniqueRecipients, $stats.ExternalCount, $stats.ReaderCount)
+    Write-Host ("Unique delivery targets: {0:N0} | External: {1:N0} | Reader-only rows: {2:N0}" -f $stats.UniqueRecipients, $stats.ExternalCount, $stats.ReaderCount)
     Write-Host ("Groups traversed (by path): {0:N0} | Max depth: {1:N0} | Duplicate paths: {2:N0} | Cycles skipped: {3:N0}" -f $stats.GroupsTraversed, $stats.MaxDepth, $stats.DuplicatePaths, $stats.CyclesSkipped)
     Write-Host ("Unsupported nodes: {0:N0} | Errors: {1:N0} | Duration: {2:N1} s" -f $stats.UnsupportedNodes, $stats.ErrorNodes, $stats.Duration.TotalSeconds)
     if ($stats.Truncated) {
@@ -6823,7 +6825,7 @@ function Show-ExchangeEffectiveGroupMembers {
 function Invoke-ExchangeGroupExpansionMenu {
     param($Target)
 
-    $allowedTypes = @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup', 'DynamicDistributionGroup', 'GroupMailbox')
+    $allowedTypes = @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup', 'MailNonUniversalGroup', 'RoomList', 'DynamicDistributionGroup', 'GroupMailbox')
     if ($Target) {
         $group = $Target.Raw
     }
