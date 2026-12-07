@@ -6512,6 +6512,348 @@ function Invoke-ExchangeGroupSenderAccessMenu {
         Set-ExchangeGroupSenderAccessSafe -Target $Target -AllowExternalSenders $allowExternalSenders
     }
 }
+function Get-ExchangeGroupNodeMembers {
+    param(
+        [Parameter(Mandatory = $true)][string]$Type,
+        [Parameter(Mandatory = $true)][string]$Identity
+    )
+
+    $result = [pscustomobject]@{
+        Members         = @()
+        ExpansionMethod = 'None'
+        MemberCount     = $null
+        Status          = 'Success'
+        Message         = ''
+    }
+
+    try {
+        switch ($Type) {
+            { Test-StaticMailEnabledGroupType -RecipientType $_ } {
+                $result.ExpansionMethod = 'StaticMembership'
+                $result.Members = @(Invoke-ReadWithRetry -Operation "Read members of $Identity" -ScriptBlock {
+                    @(Get-DistributionGroupMember -Identity $Identity -ResultSize Unlimited -ErrorAction Stop)
+                })
+            }
+            'DynamicDistributionGroup' {
+                $result.ExpansionMethod = 'DynamicPreview'
+                $groups = @(Invoke-ReadWithRetry -Operation "Read dynamic group $Identity" -ScriptBlock {
+                    @(Get-DynamicDistributionGroup -Identity $Identity -ErrorAction Stop)
+                })
+                if ($groups.Count -ne 1) {
+                    throw 'The dynamic group identity did not resolve to exactly one group.'
+                }
+                $ddg = $groups[0]
+                $filter = (ConvertTo-PlainString (Get-SafeProperty $ddg 'RecipientFilter')).Trim()
+                if (-not $filter) {
+                    throw 'The dynamic group did not return a recipient filter; no preview was run.'
+                }
+
+                # RecipientContainer is the documented DDG recipient scope.
+                # Do not bind the OU parameter to a missing or empty value.
+                $ou = (ConvertTo-PlainString (Get-SafeProperty $ddg 'RecipientContainer')).Trim()
+                if (-not $ou) {
+                    $ou = (ConvertTo-PlainString (Get-SafeProperty $ddg 'OrganizationalUnit')).Trim()
+                }
+                $previewParameters = @{
+                    RecipientPreviewFilter = $filter
+                    ResultSize            = 'Unlimited'
+                    ErrorAction           = 'Stop'
+                }
+                $result.Message = 'Point-in-time filter preview; not the stored delivery membership.'
+                if ($ou) {
+                    $previewParameters['OrganizationalUnit'] = $ou
+                }
+                else {
+                    $result.Message += ' No recipient container or OU was returned; no OU scope was applied.'
+                }
+                $result.Members = @(Invoke-ReadWithRetry -Operation "Preview dynamic group $Identity" -ScriptBlock {
+                    @(Get-Recipient @previewParameters)
+                })
+            }
+            'GroupMailbox' {
+                $result.ExpansionMethod = 'UnifiedGroupLinks'
+                $result.Members = @(Invoke-ReadWithRetry -Operation "Read Microsoft 365 Group member links for $Identity" -ScriptBlock {
+                    @(Get-UnifiedGroupLinks -Identity $Identity -LinkType Members -ResultSize Unlimited -ErrorAction Stop)
+                })
+            }
+            default {
+                $result.Status = 'Unsupported'
+                $result.Message = "Group type '$Type' is not supported for expansion."
+                return $result
+            }
+        }
+        $result.MemberCount = $result.Members.Count
+    }
+    catch {
+        $result.Status = 'Error'
+        $result.Message = Get-ExceptionText -ErrorRecord $_
+    }
+    return $result
+}
+function Get-ExchangeEffectiveGroupMembers {
+    param(
+        [Parameter(Mandatory = $true)]$RootGroup,
+        [switch]$IncludeReaders
+    )
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue([pscustomobject]@{ Recipient = $RootGroup; Parent = $null; ReaderOnly = $false; Key = ''; Path = ''; Depth = 0 })
+    $members = New-Object System.Collections.Generic.List[object]
+    $logRows = New-Object System.Collections.Generic.List[object]
+    $memberIndex = @{}
+    $groupReads = @{}
+    $stats = [pscustomobject]@{
+        UniqueRecipients = 0
+        ExternalCount    = 0
+        ReaderCount      = 0
+        GroupsTraversed  = 0
+        MaxDepth         = 0
+        DuplicatePaths   = 0
+        CyclesSkipped    = 0
+        UnsupportedNodes = 0
+        ErrorNodes       = 0
+        Duration         = [timespan]::Zero
+        Truncated        = $false
+    }
+    $nodesVisited = 0
+    $rootName = ''
+    $rootIdentity = ''
+
+    while ($queue.Count -gt 0) {
+        $node = $queue.Dequeue()
+        $nodesVisited++
+        $recipient = $node.Recipient
+        $type = ConvertTo-PlainString (Get-SafeProperty $recipient 'RecipientTypeDetails')
+        $baseType = ConvertTo-PlainString (Get-SafeProperty $recipient 'RecipientType')
+        if (-not $type) { $type = $baseType }
+        $smtpAddress = (ConvertTo-PlainString (Get-SafeProperty $recipient 'PrimarySmtpAddress')).Trim()
+        $objectId = (ConvertTo-PlainString (Get-SafeProperty $recipient 'ExternalDirectoryObjectId')).Trim()
+        $identity = $smtpAddress
+        if (-not $identity) {
+            $identity = (ConvertTo-PlainString (Get-SafeProperty $recipient 'Identity')).Trim()
+            if (-not $identity) { $identity = $objectId }
+        }
+        if ($identity) {
+            # SMTP is shared across the Exchange endpoints even when only one
+            # returns ExternalDirectoryObjectId for the same recipient.
+            $node.Key = Get-ExchangeRecipientTraversalKey -Recipient ([pscustomobject]@{
+                Identity = $identity
+                ObjectId = if (-not $smtpAddress) { $objectId }
+            })
+        }
+        $displayName = ConvertTo-PlainString (Get-SafeProperty $recipient 'DisplayName')
+        if (-not $displayName) { $displayName = $identity }
+        $label = if ($identity) { $identity } elseif ($displayName) { $displayName } else { '(unknown recipient)' }
+        if ($null -eq $node.Parent) {
+            $rootName = $displayName
+            $rootIdentity = $identity
+            $node.Path = $label
+        }
+        elseif ($node.ReaderOnly) {
+            $node.Path = $node.Parent.Path
+            $node.Depth = $node.Parent.Depth
+        }
+        else {
+            $node.Path = '{0} > {1}' -f $node.Parent.Path, $label
+            $node.Depth = $node.Parent.Depth + 1
+        }
+        $stats.MaxDepth = [Math]::Max($stats.MaxDepth, $node.Depth)
+
+        $isUnified = $type -eq 'GroupMailbox' -and -not $node.ReaderOnly
+        $isGroup = -not $node.ReaderOnly -and ($type -match 'Group|^RoomList$' -or $baseType -match 'Group')
+        $delivery = if ($node.ReaderOnly) { 'ReaderOnly' } elseif ($isUnified) { 'GroupMailbox' } else { 'Recipient' }
+        $externalAddress = (ConvertTo-PlainString (Get-SafeProperty $recipient 'ExternalEmailAddress')).Trim()
+        $isExternal = [bool]$externalAddress -or $type -in @('MailContact', 'MailUser', 'GuestMailUser', 'RemoteUserMailbox')
+        $logRow = [pscustomobject][ordered]@{
+            Group           = $displayName
+            Identity        = $identity
+            Depth           = $node.Depth
+            Path            = $node.Path
+            Type            = $type
+            ExpansionMethod = 'None'
+            MemberCount     = $null
+            CycleSkipped    = $false
+            Status          = 'Success'
+            Message         = ''
+        }
+        if (-not $node.Key -or -not $type -or (-not $isGroup -and -not $node.ReaderOnly -and -not $smtpAddress -and -not $isExternal)) {
+            $stats.UnsupportedNodes++
+            $logRow.Status = 'Unsupported'
+            $logRow.Message = 'The node has no usable identity, recipient type, or delivery address.'
+            $logRows.Add($logRow)
+            continue
+        }
+
+        if ($isGroup) {
+            # A repeated ancestor is a cycle; a shared group reached through
+            # another branch is a valid path and must still be followed.
+            $ancestor = $node.Parent
+            while ($null -ne $ancestor -and $ancestor.Key -ne $node.Key) { $ancestor = $ancestor.Parent }
+            if ($null -ne $ancestor) {
+                $stats.CyclesSkipped++
+                $logRow.CycleSkipped = $true
+                $logRow.Status = 'Skipped'
+                $logRow.Message = 'The group already appears in this path.'
+                $logRows.Add($logRow)
+                continue
+            }
+
+            $stats.GroupsTraversed++
+            # Keep live reads only for this report. Replay the same results
+            # for additional paths, including a single preview per DDG.
+            if (-not $groupReads.ContainsKey($node.Key)) {
+                $groupReads[$node.Key] = Get-ExchangeGroupNodeMembers -Type $type -Identity $identity
+            }
+            $expansion = $groupReads[$node.Key]
+            $logRow.ExpansionMethod = $expansion.ExpansionMethod
+            $logRow.MemberCount = $expansion.MemberCount
+            $logRow.Status = $expansion.Status
+            $logRow.Message = $expansion.Message
+            $logRows.Add($logRow)
+            if ($expansion.Status -eq 'Unsupported') { $stats.UnsupportedNodes++ }
+            if ($expansion.Status -eq 'Error') { $stats.ErrorNodes++ }
+
+            if (-not $isUnified -or $IncludeReaders) {
+                foreach ($child in $expansion.Members) {
+                    if (($nodesVisited + $queue.Count) -ge $script:NestedGroupTraversalLimit) {
+                        $stats.Truncated = $true
+                        break
+                    }
+                    $queue.Enqueue([pscustomobject]@{ Recipient = $child; Parent = $node; ReaderOnly = $isUnified; Key = ''; Path = ''; Depth = 0 })
+                }
+            }
+            if (-not $isUnified) { continue }
+        }
+
+        # Reader-only access is a separate reporting class. It must not mask
+        # a genuine delivery path for a member who is also on a distribution list.
+        $memberKey = '{0}|{1}' -f $delivery, $node.Key
+        if ($memberIndex.ContainsKey($memberKey)) {
+            $memberIndex[$memberKey].PathCount++
+            $stats.DuplicatePaths++
+            continue
+        }
+
+        $row = [pscustomobject][ordered]@{
+            RootGroup          = $rootName
+            RootIdentity       = $rootIdentity
+            Path               = $node.Path
+            Depth              = $node.Depth
+            DisplayName        = $displayName
+            PrimarySmtpAddress = $smtpAddress
+            RecipientType      = $type
+            Delivery           = $delivery
+            IsExternal         = $isExternal
+            MemberCount        = $logRow.MemberCount
+            PathCount          = 1
+            Status             = $logRow.Status
+        }
+        $memberIndex[$memberKey] = $row
+        $members.Add($row)
+        if ($node.ReaderOnly) { $stats.ReaderCount++ }
+        else {
+            $stats.UniqueRecipients++
+            if ($isExternal) { $stats.ExternalCount++ }
+        }
+    }
+
+    if ($stats.Truncated) {
+        $logRows.Add([pscustomobject][ordered]@{
+            Group = $rootName; Identity = $rootIdentity; Depth = 0; Path = $rootIdentity
+            Type = ''; ExpansionMethod = 'None'; MemberCount = $null; CycleSkipped = $false
+            Status = 'Truncated'; Message = "The $script:NestedGroupTraversalLimit-node traversal limit left paths unprocessed."
+        })
+    }
+
+    $timer.Stop()
+    $stats.Duration = $timer.Elapsed
+    return [pscustomobject]@{
+        RootGroup    = $rootName
+        RootIdentity = $rootIdentity
+        Members      = $members.ToArray()
+        LogRows      = $logRows.ToArray()
+        Stats        = $stats
+    }
+}
+function Export-ExchangeEffectiveGroupMembers {
+    param([Parameter(Mandatory = $true)]$Result)
+
+    Initialize-OutputDirectories
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $memberPath = Join-Path $script:ExportDirectory ('EffectiveGroupRecipients-{0}.csv' -f $timestamp)
+    $logPath = Join-Path $script:ExportDirectory ('EffectiveGroupTraversal-{0}.csv' -f $timestamp)
+
+    if ($Result.Members.Count -gt 0) {
+        $Result.Members | Export-Csv -LiteralPath $memberPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    }
+    else {
+        '"RootGroup","RootIdentity","Path","Depth","DisplayName","PrimarySmtpAddress","RecipientType","Delivery","IsExternal","MemberCount","PathCount","Status"' |
+            Set-Content -LiteralPath $memberPath -Encoding UTF8 -ErrorAction Stop
+    }
+    $Result.LogRows | Export-Csv -LiteralPath $logPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+
+    return [pscustomobject]@{
+        MembersPath = $memberPath
+        LogPath     = $logPath
+    }
+}
+function Show-ExchangeEffectiveGroupMembers {
+    param([Parameter(Mandatory = $true)]$Result)
+
+    $stats = $Result.Stats
+    Write-Host ''
+    Write-Host ("Effective group recipients: {0} <{1}>" -f $Result.RootGroup, $Result.RootIdentity) -ForegroundColor Cyan
+    Write-Host ("Unique delivery recipients: {0:N0} | External: {1:N0} | Reader-only rows: {2:N0}" -f $stats.UniqueRecipients, $stats.ExternalCount, $stats.ReaderCount)
+    Write-Host ("Groups traversed (by path): {0:N0} | Max depth: {1:N0} | Duplicate paths: {2:N0} | Cycles skipped: {3:N0}" -f $stats.GroupsTraversed, $stats.MaxDepth, $stats.DuplicatePaths, $stats.CyclesSkipped)
+    Write-Host ("Unsupported nodes: {0:N0} | Errors: {1:N0} | Duration: {2:N1} s" -f $stats.UnsupportedNodes, $stats.ErrorNodes, $stats.Duration.TotalSeconds)
+    if ($stats.Truncated) {
+        Write-Warning ("TRUNCATED: The {0:N0}-node traversal limit left paths unprocessed. Counts are partial." -f $script:NestedGroupTraversalLimit)
+    }
+    if ($stats.ErrorNodes -or $stats.UnsupportedNodes) {
+        Write-Warning 'Some nodes could not be processed. Export the traversal log for details.'
+    }
+    Write-Host 'Dynamic groups are point-in-time previews. This is not a message-delivery trace.' -ForegroundColor Gray
+    if (Confirm-Action -Prompt 'Export the recipients and traversal log to CSV?' -Default No) {
+        $paths = Export-ExchangeEffectiveGroupMembers -Result $Result
+        Write-Host ("Recipients export created: {0}" -f $paths.MembersPath) -ForegroundColor Green
+        Write-Host ("Traversal export created: {0}" -f $paths.LogPath) -ForegroundColor Green
+    }
+}
+function Invoke-ExchangeGroupExpansionMenu {
+    param($Target)
+
+    $allowedTypes = @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup', 'DynamicDistributionGroup', 'GroupMailbox')
+    if ($Target) {
+        $group = $Target.Raw
+    }
+    else {
+        Write-Host ''
+        Write-Host 'Effective group recipients' -ForegroundColor Cyan
+        Show-CurrentServiceNavigationOptions
+        $search = (Read-Host 'Group name, alias, or email address').Trim()
+        if (-not $search -or $search -eq '0') { return }
+        if ($search -eq '00') { Invoke-CurrentServiceHome }
+
+        $group = Resolve-ExchangeRecipientSearch -SearchText $search -AllowedRecipientTypes $allowedTypes -OperationLabel 'effective group recipients'
+        if (-not $group) {
+            if ($script:ExchangeSearchCancelled) { return }
+            Write-Warning ("No distribution group, mail-enabled security group, dynamic distribution group, or Microsoft 365 Group matched '{0}'." -f $search)
+            return
+        }
+    }
+
+    $type = ConvertTo-PlainString (Get-SafeProperty $group 'RecipientTypeDetails')
+    if ($type -notin $allowedTypes) {
+        Write-Warning ("Recipient type '{0}' is not a supported group for effective group recipients." -f $type)
+        return
+    }
+
+    $includeReaders = Confirm-Action -Prompt 'Expand Microsoft 365 Group members as reader-only rows?' -Default No
+    Write-Host 'Reading live group membership...' -ForegroundColor Gray
+    $result = Get-ExchangeEffectiveGroupMembers -RootGroup $group -IncludeReaders:$includeReaders
+    Show-ExchangeEffectiveGroupMembers -Result $result
+}
 function Invoke-ExchangeGroupMembershipOwnershipMenu {
     param([Parameter(Mandatory = $true)]$Target)
 
@@ -6522,6 +6864,7 @@ function Invoke-ExchangeGroupMembershipOwnershipMenu {
         Write-Host 'Current assignments'
         Write-Host '[1] View members and owners'
         Write-Host '[2] Export members and owners to CSV'
+        Write-Host '[7] View effective recipients (nested)'
         Write-Host ''
         Write-Host 'Membership'
         Write-Host '[3] Add member (user or mail-enabled group)'
@@ -6541,9 +6884,10 @@ function Invoke-ExchangeGroupMembershipOwnershipMenu {
                 '4' { Invoke-GroupMemberChange -Target $Target -Present $false }
                 '5' { Invoke-ExchangeGroupOwnerChange -Target $Target -Present $true }
                 '6' { Invoke-ExchangeGroupOwnerChange -Target $Target -Present $false }
+                '7' { Invoke-ExchangeGroupExpansionMenu -Target $Target }
                 '0' { return }
                 '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
-                default { Write-Warning 'Enter a number from 0 through 6.' }
+                default { Write-Warning 'Enter a number from 0 through 7.' }
             }
         }
         catch {
@@ -7788,9 +8132,10 @@ function Invoke-ExchangeAdministrationMenu {
         Write-Host 'Diagnostics and reporting'
         Write-Host '[4] Message trace'
         Write-Host '[5] Mail-flow diagnostics'
+        Write-Host '[6] Effective group recipients'
         Write-Host ''
         Write-Host 'Cached service data'
-        Write-Host '[6] Force refresh Exchange recipient directory'
+        Write-Host '[7] Force refresh Exchange recipient directory'
         Write-Host ''
         Write-Host '[0] Exit'
 
@@ -7801,10 +8146,11 @@ function Invoke-ExchangeAdministrationMenu {
                 '3' { Invoke-BulkExchangeOperationsMenu }
                 '4' { Invoke-MessageTraceMenu }
                 '5' { Invoke-MailFlowDiagnosticsMenu }
-                '6' { Invoke-ManualExchangeRecipientDirectoryRefresh }
+                '6' { Invoke-ExchangeGroupExpansionMenu }
+                '7' { Invoke-ManualExchangeRecipientDirectoryRefresh }
                 '0' { return }
                 '00' { continue }
-                default { Write-Warning 'Enter a number from 0 through 6.' }
+                default { Write-Warning 'Enter a number from 0 through 7.' }
             }
         }
         catch {

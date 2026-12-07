@@ -11,7 +11,7 @@ Run only `M365-Exchange-Admin.ps1` in a fresh Windows PowerShell 5.1 window.
 - Confirm the recipient directory loads when absent.
 - Exit and run the same script again in the same window; confirm the cached directory can be continued or reloaded.
 - Confirm `[0]` exits and `[00]` returns to Exchange Online administration from nested menus.
-- From the main menu, run `[6] Force refresh Exchange recipient directory`; confirm the timestamp changes and the refreshed global cache is reused after relaunching the script in the same window.
+- From the main menu, run `[7] Force refresh Exchange recipient directory`; confirm the timestamp changes and the refreshed global cache is reused after relaunching the script in the same window.
 
 ## Read-only checks
 
@@ -23,6 +23,30 @@ Run only `M365-Exchange-Admin.ps1` in a fresh Windows PowerShell 5.1 window.
 - Run a sender-only, recipient-only, and sender-to-recipient message trace.
 - Open one delivery-detail result and export a summary.
 - View mail-flow diagnostic sections.
+
+## Effective group recipients (read-only)
+
+Use approved, pre-existing fixtures in a test tenant and an account with the **View-Only Recipients** Exchange role. Addresses under `example.com` below are placeholders. Do not create fixtures or send messages from the report.
+
+1. Start the Exchange script in Windows PowerShell 5.1. In the main menu select `[6] Effective group recipients`, enter the fixture's SMTP address (also try its alias and display name), and press Enter at the Microsoft 365 Group prompt unless testing reader rows. At the export prompt enter `y`.
+2. Open `EffectiveGroupRecipients-YYYYMMDD-HHMMSS.csv` and `EffectiveGroupTraversal-YYYYMMDD-HHMMSS.csv` under `Output\Exports` (or the configured output root). Check that the root is at depth 0, a direct member is at depth 1, and first paths show each hop. Compare the counts with the summary and confirm neither viewing nor exporting adds an audit CSV row.
+3. Repeat for each fixture:
+
+   | Fixture | Expected result |
+   | --- | --- |
+   | Flat DG or mail-enabled security group (`flat@example.com`) | Direct recipients match `Get-DistributionGroupMember -Identity 'flat@example.com' -ResultSize Unlimited -ErrorAction Stop`. The group has one successful `StaticMembership` log row. Test both group types. |
+   | Two levels (`two-level@example.com` → nested group → mailbox), with the mailbox also listed directly | One mailbox row at depth 1 with `PathCount=2`; both groups appear in the traversal log. |
+   | Four levels (`four-level@example.com` → three nested groups → mailbox) | Mailbox at depth 4, all four group visits logged. If two branches reach a shared group, confirm both paths are logged and downstream `PathCount` increases without a cycle warning. |
+   | Cycle (`cycle-a@example.com` → `cycle-b@example.com` → `cycle-a@example.com`) | If Exchange permits a cycle to exist in the fixture, the repeated edge is logged with `CycleSkipped=True`, the summary counts it, and other members are still reported. If no such fixture can exist, use mocked membership results for this case. |
+   | External contact (`external-contact@example.com`) | The contact is a leaf with `RecipientType=MailContact` and `IsExternal=True`. |
+   | Dynamic group (`dynamic@example.com`) | Inspect `Get-DynamicDistributionGroup -Identity 'dynamic@example.com' -ErrorAction Stop` for `RecipientFilter`, `RecipientContainer`, and `OrganizationalUnit`. Compare the direct preview with `Get-Recipient -RecipientPreviewFilter` using the group's filter and `-ResultSize Unlimited -ErrorAction Stop`; pass `-OrganizationalUnit` with the recipient container if present, otherwise the returned OU if present. Verify `ExpansionMethod=DynamicPreview`, a point-in-time note, and no blank OU argument when neither property is returned. |
+   | Microsoft 365 Group (`unified@example.com`) | With default No, just one row: `RecipientType=GroupMailbox`, `Delivery=GroupMailbox`, with `MemberCount` matching `Get-UnifiedGroupLinks -Identity 'unified@example.com' -LinkType Members -ResultSize Unlimited -ErrorAction Stop`. Run again with `y`: preserve that row and add `Delivery=ReaderOnly` rows at the group's same depth/path. There must be no further traversal from reader rows, and they must not increase the unique delivery count. |
+   | Empty group (`empty@example.com`) | Zero recipients; the members CSV is header-only. The group log shows success and a member count of 0. |
+   | Group with 5,000+ members (`large@example.com`) | `TRUNCATED` appears in the console and `Status=Truncated` is recorded in the traversal CSV. The 5,000-node budget includes the root and visited paths, so a flat group has at most 4,999 reported recipients. No exception is thrown. |
+   | Hidden-from-GAL group (`hidden@example.com`) | Resolve by primary SMTP address and verify live membership is reported despite the group being hidden from address lists. |
+
+4. From `[1] Manage an Exchange recipient`, select a supported static group, open `[3] Manage membership and ownership`, and choose `[7] View effective recipients (nested)`. Confirm it reuses the selected group without a second search. Test `[0]` to go back and `[00]` to return to Exchange administration in the search and nested menus. On the main-menu report, enter a known user mailbox and confirm it is rejected without a membership lookup.
+5. With an existing directory cache, rerun the report after a separately approved membership change and confirm the report reflects current membership without a directory refresh.
 
 ## Controlled write checks
 
