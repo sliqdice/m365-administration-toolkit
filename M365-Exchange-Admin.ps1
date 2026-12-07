@@ -47,7 +47,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.2.0'
+$script:ToolVersion = '1.3.0'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
