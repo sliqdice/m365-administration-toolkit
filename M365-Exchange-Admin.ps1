@@ -6665,8 +6665,12 @@ function Get-ExchangeEffectiveGroupMembers {
         $isGroup = -not $node.ReaderOnly -and ($type -in $groupTypes -or $baseType -in $groupTypes)
         $delivery = if ($node.ReaderOnly) { 'ReaderOnly' } elseif ($isUnified) { 'GroupMailbox' } else { 'Recipient' }
         $externalAddress = (ConvertTo-PlainString (Get-SafeProperty $recipient 'ExternalEmailAddress')).Trim()
-        # Remote mailboxes are on-premises mailboxes in the same organization, not external recipients.
-        $isExternal = [bool]$externalAddress -or $type -in @('MailContact', 'MailUser', 'GuestMailUser')
+        # Hybrid Remote* mailboxes are on-premises mailboxes in the same organization.
+        # They can expose a routing address in ExternalEmailAddress, so force them internal.
+        $isExternal = $false
+        if ($type -notlike 'Remote*') {
+            $isExternal = [bool]$externalAddress -or $type -in @('MailContact', 'MailUser', 'GuestMailUser')
+        }
         $logRow = [pscustomobject][ordered]@{
             Group           = $displayName
             Identity        = $identity
