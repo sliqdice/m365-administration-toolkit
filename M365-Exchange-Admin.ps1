@@ -6706,6 +6706,13 @@ function Get-ExchangeEffectiveGroupMembers {
             }
 
             $stats.GroupsTraversed++
+            if (-not $isUnified -and (($nodesVisited + $queue.Count) -ge $script:NestedGroupTraversalLimit)) {
+                $stats.Truncated = $true
+                $logRow.Status = 'Truncated'
+                $logRow.Message = 'Expansion skipped because the traversal limit was reached before this group was processed.'
+                $logRows.Add($logRow)
+                continue
+            }
             # Keep live reads only for this report. Replay the same results
             # for additional paths, including a single preview per DDG.
             if (-not $groupReads.ContainsKey($node.Key)) {
