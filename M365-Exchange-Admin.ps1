@@ -6600,9 +6600,8 @@ function Get-ExchangeEffectiveGroupMembers {
     $queue = New-Object System.Collections.Queue
     $queue.Enqueue([pscustomobject]@{ Recipient = $RootGroup; Parent = $null; ReaderOnly = $false; Key = ''; Path = ''; Depth = 0 })
     $members = New-Object System.Collections.Generic.List[object]
+    $memberKeys = New-Object System.Collections.Generic.List[object]
     $logRows = New-Object System.Collections.Generic.List[object]
-    $memberByObjectId = @{}
-    $memberBySmtp = @{}
     $groupReads = @{}
     $stats = [pscustomobject]@{
         UniqueRecipients = 0
@@ -6756,22 +6755,12 @@ function Get-ExchangeEffectiveGroupMembers {
 
         # Reader-only access is a separate reporting class. It must not mask
         # a genuine delivery path for a member who is also on a distribution list.
-        $identityKey = if ($objectId) { '{0}|{1}' -f $delivery, $objectId } else { '' }
-        $smtpKey = if ($smtpAddress) { '{0}|{1}' -f $delivery, $smtpAddress } else { '' }
-        $existingRow = $null
-        if ($identityKey -and $memberByObjectId.ContainsKey($identityKey)) {
-            $existingRow = $memberByObjectId[$identityKey]
-        }
-        elseif ($smtpKey -and $memberBySmtp.ContainsKey($smtpKey)) {
-            $existingRow = $memberBySmtp[$smtpKey]
-        }
-        if ($null -ne $existingRow) {
-            $existingRow.PathCount++
-            $stats.DuplicatePaths++
-            if ($identityKey) { $memberByObjectId[$identityKey] = $existingRow }
-            if ($smtpKey) { $memberBySmtp[$smtpKey] = $existingRow }
-            continue
-        }
+        # Keys are consolidated after traversal so rows that only reveal a shared
+        # identifier later can still be merged into one recipient.
+        $entryKeys = New-Object System.Collections.Generic.List[string]
+        if ($objectId) { $entryKeys.Add((('{0}|id|{1}' -f $delivery, $objectId)).ToLowerInvariant()) }
+        if ($smtpAddress) { $entryKeys.Add((('{0}|smtp|{1}' -f $delivery, $smtpAddress)).ToLowerInvariant()) }
+        if ($identity) { $entryKeys.Add((('{0}|identity|{1}' -f $delivery, $identity)).ToLowerInvariant()) }
 
         $row = [pscustomobject][ordered]@{
             RootGroup          = $rootName
@@ -6787,13 +6776,60 @@ function Get-ExchangeEffectiveGroupMembers {
             PathCount          = 1
             Status             = $logRow.Status
         }
-        if ($identityKey) { $memberByObjectId[$identityKey] = $row }
-        if ($smtpKey) { $memberBySmtp[$smtpKey] = $row }
         $members.Add($row)
-        if ($node.ReaderOnly) { $stats.ReaderCount++ }
-        else {
-            $stats.UniqueRecipients++
-            if ($isExternal) { $stats.ExternalCount++ }
+        $memberKeys.Add($entryKeys.ToArray())
+    }
+
+    $entryCount = $members.Count
+    if ($entryCount -gt 0) {
+        $parent = New-Object 'int[]' $entryCount
+        for ($index = 0; $index -lt $entryCount; $index++) { $parent[$index] = $index }
+        $keyOwner = @{}
+        for ($index = 0; $index -lt $entryCount; $index++) {
+            foreach ($key in $memberKeys[$index]) {
+                if ($keyOwner.ContainsKey($key)) {
+                    $left = $index
+                    while ($parent[$left] -ne $left) { $left = $parent[$left] }
+                    $right = [int]$keyOwner[$key]
+                    while ($parent[$right] -ne $right) { $right = $parent[$right] }
+                    if ($left -ne $right) { $parent[$right] = $left }
+                }
+                else {
+                    $keyOwner[$key] = $index
+                }
+            }
+        }
+
+        $grouped = @{}
+        for ($index = 0; $index -lt $entryCount; $index++) {
+            $root = $index
+            while ($parent[$root] -ne $root) { $root = $parent[$root] }
+            if (-not $grouped.ContainsKey($root)) {
+                $grouped[$root] = New-Object System.Collections.Generic.List[int]
+            }
+            $grouped[$root].Add($index)
+        }
+
+        $consolidated = New-Object System.Collections.Generic.List[object]
+        foreach ($group in $grouped.Values) {
+            $representative = $members[$group[0]]
+            foreach ($index in $group) {
+                if ($members[$index].PrimarySmtpAddress) {
+                    $representative = $members[$index]
+                    break
+                }
+            }
+            $representative.PathCount = $group.Count
+            $consolidated.Add($representative)
+        }
+        $members = $consolidated
+        $stats.DuplicatePaths = $entryCount - $members.Count
+        foreach ($row in $members) {
+            if ($row.Delivery -eq 'ReaderOnly') { $stats.ReaderCount++ }
+            else {
+                $stats.UniqueRecipients++
+                if ($row.IsExternal) { $stats.ExternalCount++ }
+            }
         }
     }
 
