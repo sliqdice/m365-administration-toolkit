@@ -62,9 +62,12 @@ Replace the example SharePoint URL with the exact admin URL for your tenant. If 
 - **Site discovery:** Search SharePoint and OneDrive sites by URL or by a text fragment. Open the site inspector for more detail or export the cached site inventory.
 - **Site administration:** View, export, add, and remove site collection administrators. Use a complete UPN or email address for an administrator change.
 - **Storage and access:** View storage usage, manage supported manual quotas and site lock states, and request a supported OneDrive quota reset.
+- **Custom-script window:** Allow new customizations on an eligible SharePoint site for up to 24 hours, or block them immediately. Blocking does not stop existing custom scripts.
 - **Reporting and bulk operations:** View tenant configuration, export live site-sharing configuration, and import site-administrator or storage-quota changes from CSV.
 
 **Example: export site information.** Use **Manage a SharePoint or OneDrive site** for one site’s inspector. Use **SharePoint reports and tenant configuration** to export cached inventory or request a live site-sharing report. The cached inventory is a snapshot; refresh it before relying on it for recent changes.
+
+**Example: open a temporary custom-script window.** Select an approved, unlocked, non-root SharePoint site, then choose **[6] Manage custom scripts** > **[1] Allow custom scripts for up to 24 hours**. Confirm the site URL, then check that the menu or site inspector reports `Allowed`. Choose **[2] Block custom scripts now** when the customization is complete. The toolkit does not change this setting on OneDrive sites.
 
 ## Tenant-specific options
 
@@ -147,6 +150,7 @@ For **Teams bulk phone and voice assignments**, copy [`TeamsVoicePolicyMap-Examp
 | Module missing or a command is unavailable | Confirm you are in Windows PowerShell 5.1. Accept the install prompt for a missing module, or install it manually from an approved source. If the module loads but lacks a required command, note the reported version and update it in a fresh window. |
 | Teams policy or directory object is missing | Confirm the signed-in tenant, then refresh the relevant policy, user, recipient, or site directory. |
 | SharePoint startup fails | Check that `-SharePointAdminUrl` is the tenant’s admin endpoint, then verify the sign-in account has the needed SharePoint permissions. |
+| SharePoint custom scripts are `Blocked` after being allowed | This is expected: [Microsoft resets the site setting to `Blocked` within 24 hours](https://learn.microsoft.com/en-us/sharepoint/allow-or-prevent-custom-script). There is no supported permanent per-site enable; the toolkit does not reapply the setting. |
 | CSV import is blocked | Review the preflight result for missing headers, invalid target identities, wrong policy names, or an unmapped site/route. Compare the input against the corresponding template. |
 | A write is still pending | Check the object in the service and review the audit or result CSV before resubmitting the change. |
 

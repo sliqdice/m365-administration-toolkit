@@ -37,6 +37,7 @@
 
 - Interactive Teams voice-policy changes require explicit confirmation and skip unselected settings.
 - Write operations retain state checks, verification, audit records, and safe retry behaviour.
+- SharePoint custom-script changes confirm with Allow defaulting to No and Block to Yes, are read-only on OneDrive, refuse changing root or locked sites to Allowed, warn of Microsoft's 24-hour reset, and verify changes by live read-back.
 - CSV imports retain complete preflight before writes.
 - Service caches have separate global names and schema versions.
 - Audit filenames are service-specific.

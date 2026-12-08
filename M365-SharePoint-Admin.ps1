@@ -42,7 +42,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.2.0'
+$script:ToolVersion = '1.3.0'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -824,6 +824,21 @@ function Show-CurrentSharePointSiteBanner {
     Write-Host ("Currently managing SharePoint site: {0} <{1}>" -f $Target.DisplayName, $Target.Identity) -ForegroundColor Cyan
     Write-Host ("Site type                         : {0}" -f $Target.SiteType)
 }
+function Get-SharePointCustomScriptState {
+    param([Parameter(Mandatory = $true)]$Site)
+
+    # Identity reads can expose the denial setting as Enabled/Disabled rather than a Boolean.
+    $deny = ConvertTo-PlainString (Get-SafeProperty $Site 'DenyAddAndCustomizePages')
+    switch ($deny) {
+        'True'     { return 'Blocked' }
+        'Enabled'  { return 'Blocked' }
+        '1'        { return 'Blocked' }
+        'False'    { return 'Allowed' }
+        'Disabled' { return 'Allowed' }
+        '0'        { return 'Allowed' }
+        default    { return 'Unknown' }
+    }
+}
 function Get-SharePointSiteInspector {
     param([Parameter(Mandatory = $true)]$Target)
 
@@ -840,6 +855,7 @@ function Get-SharePointSiteInspector {
         GroupId                          = ConvertTo-PlainString (Get-SafeProperty $site 'GroupId')
         Status                           = ConvertTo-PlainString (Get-SafeProperty $site 'Status')
         LockState                        = ConvertTo-PlainString (Get-SafeProperty $site 'LockState')
+        CustomScriptState                = Get-SharePointCustomScriptState -Site $site
         SharingCapability                = ConvertTo-PlainString (Get-SafeProperty $site 'SharingCapability')
         StorageUsedMB                    = $used
         StorageUsedGB                    = [math]::Round($used / 1024, 2)
@@ -979,14 +995,15 @@ function Invoke-SharePointStateChange {
         [Parameter(Mandatory = $true)][string]$RequestedState,
         [Parameter(Mandatory = $true)][scriptblock]$ReadState,
         [Parameter(Mandatory = $true)][scriptblock]$WriteAction,
-        [int]$VerificationTimeoutSeconds = 30
+        [int]$VerificationTimeoutSeconds = 30,
+        [string]$Details = ''
     )
 
     $lastError = ''
     for ($attempt = 1; $attempt -le $script:WriteAttemptCount; $attempt++) {
         $current = ConvertTo-PlainString (& $ReadState)
         if ($current -ieq $RequestedState) {
-            Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true
+            Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $Details
             return $true
         }
         try {
@@ -996,11 +1013,13 @@ function Invoke-SharePointStateChange {
             $lastError = Get-ExceptionText $_
             $afterError = ConvertTo-PlainString (& $ReadState)
             if ($afterError -ieq $RequestedState) {
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details 'The desired state was verified after the service returned an error.'
+                $verifiedDetails = 'The desired state was verified after the service returned an error.'
+                if ($Details) { $verifiedDetails = "$Details; $verifiedDetails" }
+                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $verifiedDetails
                 return $true
             }
             if (-not (Test-TransientError -ErrorRecord $_) -or $attempt -ge $script:WriteAttemptCount) {
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -ErrorMessage $lastError
+                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -Details $Details -ErrorMessage $lastError
                 throw
             }
             $delay = Get-RetryDelaySeconds -ErrorRecord $_ -Attempt $attempt
@@ -1013,17 +1032,17 @@ function Invoke-SharePointStateChange {
         do {
             $current = ConvertTo-PlainString (& $ReadState)
             if ($current -ieq $RequestedState) {
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true
+                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $Details
                 return $true
             }
             Start-Sleep -Seconds 2
         } while ((Get-Date) -lt $deadline)
         $lastError = "The requested state '$RequestedState' was not visible before the verification timeout."
-        Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'PendingPropagation' -Verified $false -ErrorMessage $lastError
+        Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'PendingPropagation' -Verified $false -Details $Details -ErrorMessage $lastError
         throw $lastError
     }
 
-    Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -ErrorMessage $lastError
+    Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -Details $Details -ErrorMessage $lastError
     throw $lastError
 }
 function Set-SharePointSiteAdministratorSafe {
@@ -1356,6 +1375,92 @@ function Invoke-SharePointLockMenu {
         }
     }
 }
+function Set-SharePointCustomScriptStateSafe {
+    param(
+        [Parameter(Mandatory = $true)]$Target,
+        [Parameter(Mandatory = $true)][ValidateSet('Allowed', 'Blocked')][string]$State
+    )
+
+    $site = Get-LiveSharePointSite -Url $Target.Identity
+    if ($Target.SiteType -eq 'OneDrive' -or (Get-SharePointSiteType -Site $site) -eq 'OneDrive') {
+        throw 'Custom scripts cannot be enabled on an individual OneDrive site. This toolkit does not change the setting on OneDrive sites.'
+    }
+    $previous = Get-SharePointCustomScriptState -Site $site
+    if ($previous -eq $State) {
+        Write-Host ("No change required: custom scripts are already {0}." -f $previous) -ForegroundColor Green
+        return 'NoChange'
+    }
+
+    if ($State -eq 'Allowed') {
+        if (Test-SharePointRootSite -Url $Target.Identity) {
+            throw 'This toolkit does not allow custom scripts on the tenant root site. You can still block them here.'
+        }
+        $lockState = ConvertTo-PlainString (Get-SafeProperty $site 'LockState')
+        if ($lockState -in @('ReadOnly', 'NoAccess')) {
+            throw ("The site is {0}. Unlock the site first before allowing custom scripts." -f $lockState)
+        }
+    }
+
+    $command = Get-Command Set-SPOSite -ErrorAction Stop
+    if (-not $command.Parameters -or -not $command.Parameters.ContainsKey('DenyAddAndCustomizePages')) {
+        throw 'Set-SPOSite does not support DenyAddAndCustomizePages. Update Microsoft.Online.SharePoint.PowerShell in Windows PowerShell 5.1 and try again.'
+    }
+
+    $deny = $State -eq 'Blocked'
+    $prompt = if ($deny) { "Block custom scripts now on $($Target.Identity)?" } else { "Allow custom scripts for up to 24 hours on $($Target.Identity)?" }
+    $default = if ($deny) { 'Yes' } else { 'No' }
+    if (-not (Confirm-Action -Prompt $prompt -Default $default)) {
+        Write-Host 'Custom-script change cancelled.'
+        return 'Cancelled'
+    }
+
+    $details = if ($deny) { '' } else { 'Temporary=True;MicrosoftResetsWithinHours=24' }
+    Invoke-SharePointStateChange -ActionName 'SetSharePointCustomScriptState' -Target $Target `
+        -PreviousState $previous -RequestedState $State -Details $details `
+        -ReadState { Get-SharePointCustomScriptState -Site (Get-LiveSharePointSite -Url $Target.Identity) } `
+        -WriteAction { Set-SPOSite -Identity $Target.Identity -DenyAddAndCustomizePages $deny -ErrorAction Stop } | Out-Null
+    Write-Host ("SharePoint custom-script state verified: {0}." -f $State) -ForegroundColor Green
+    if (-not $deny) {
+        Write-Host 'Microsoft resets this site to Blocked within 24 hours.' -ForegroundColor Yellow
+    }
+    return 'Success'
+}
+function Invoke-SharePointCustomScriptMenu {
+    param([Parameter(Mandatory = $true)]$Target)
+
+    while ($true) {
+        Show-CurrentSharePointSiteBanner -Target $Target
+        $site = Get-LiveSharePointSite -Url $Target.Identity
+        $isOneDrive = $Target.SiteType -eq 'OneDrive' -or (Get-SharePointSiteType -Site $site) -eq 'OneDrive'
+        Write-Host ''
+        Write-Host 'Custom scripts' -ForegroundColor Cyan
+        Write-Host ("Current setting: {0}" -f (Get-SharePointCustomScriptState -Site $site))
+        Write-Host 'Microsoft resets Allowed to Blocked within 24 hours. There is no supported permanent per-site enable.' -ForegroundColor Yellow
+        Write-Host 'Blocking prevents new customizations; existing custom scripts continue to run.'
+        if ($isOneDrive) {
+            Write-Host 'Read-only: Custom scripts cannot be enabled on an individual OneDrive site. This toolkit does not change the setting on OneDrive sites.' -ForegroundColor Yellow
+        }
+        else {
+            Write-Host '[1] Allow custom scripts for up to 24 hours'
+            Write-Host '[2] Block custom scripts now'
+        }
+        Show-ToolkitNavigationOptions -Service SharePoint
+        $selection = (Read-Host 'Selection').Trim()
+        switch ($selection) {
+            { -not $isOneDrive -and $_ -in @('1', '2') } {
+                $state = if ($selection -eq '1') { 'Allowed' } else { 'Blocked' }
+                try { Set-SharePointCustomScriptStateSafe -Target $Target -State $state | Out-Null }
+                catch { Write-Warning (Get-ExceptionText $_) }
+            }
+            '0' { return }
+            '00' { Invoke-ToolkitNavigation -Destination SharePointHome }
+            default {
+                if ($isOneDrive) { Write-Warning 'Enter 0 or 00.' }
+                else { Write-Warning 'Enter a number from 0 through 2, or 00.' }
+            }
+        }
+    }
+}
 function Show-SharePointTenantConfiguration {
     $tenant = Invoke-ReadWithRetry -Operation 'SharePoint tenant configuration read' -ScriptBlock {
         Get-SPOTenant -ErrorAction Stop
@@ -1498,7 +1603,10 @@ function Invoke-SharePointSiteMenu {
         Write-Host '[4] Manage storage quota'
         Write-Host '[5] Manage site lock state'
         Write-Host ''
-        Write-Host '[6] Select another SharePoint or OneDrive site'
+        Write-Host 'Site customization'
+        Write-Host '[6] Manage custom scripts'
+        Write-Host ''
+        Write-Host '[7] Select another SharePoint or OneDrive site'
         Show-ToolkitNavigationOptions -Service SharePoint
         switch ((Read-Host 'Selection').Trim()) {
             '1' { Show-SharePointSiteInspector -Target $Target }
@@ -1506,10 +1614,11 @@ function Invoke-SharePointSiteMenu {
             '3' { Invoke-SharePointSiteAdminMenu -Target $Target }
             '4' { Invoke-SharePointStorageMenu -Target $Target }
             '5' { Invoke-SharePointLockMenu -Target $Target }
-            '6' { return 'Another' }
+            '6' { Invoke-SharePointCustomScriptMenu -Target $Target }
+            '7' { return 'Another' }
             '0' { return }
             '00' { Invoke-ToolkitNavigation -Destination SharePointHome }
-            default { Write-Warning 'Enter a number from 0 through 6.' }
+            default { Write-Warning 'Enter a number from 0 through 7.' }
         }
     }
 }
