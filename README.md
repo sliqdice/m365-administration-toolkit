@@ -4,7 +4,7 @@ An interactive Windows PowerShell 5.1 toolkit for day-to-day administration of *
 
 The three scripts are standalone. Run each service in its own fresh PowerShell window so its module, sign-in session, and in-memory cache stay separate. The toolkit uses the standard Microsoft service modules and does not require Microsoft Graph or PnP PowerShell.
 
-> **Testing build:** This README describes the [v1.5.0 testing pre-release](https://github.com/sliqdice/m365-administration-toolkit/releases/tag/v1.5.0). The latest stable release linked below is a separate download.
+> **Testing build:** This README describes the corrective [v1.5.1 testing pre-release](https://github.com/sliqdice/m365-administration-toolkit/releases/tag/v1.5.1). The latest stable release linked below is a separate download.
 
 [Download the latest stable release](https://github.com/sliqdice/m365-administration-toolkit/releases/latest) · [Features](#what-each-tool-does) · [Local profiles](#local-profiles) · [CSV operations](#bulk-csv-operations) · [Troubleshooting](#troubleshooting)
 
@@ -185,7 +185,7 @@ The workflow also has an optional Windows job that installs and imports the real
 
 For service validation, see the [release checklist](RELEASE-VALIDATION.md), [Exchange checks](EXCHANGE-TESTING.md), [Teams checks](TEAMS-TESTING.md), and [SharePoint checks](SHAREPOINT-TESTING.md).
 
-The `v1.5.0` testing pre-release bundles independently versioned service editions: Exchange `1.4.0`, SharePoint `1.4.0`, and Teams `1.3.0`. To return to the prior operator experience, close the PowerShell window and run the original standalone scripts from a separately extracted, approved ZIP (stable `v1.3.0`, or `v1.4.0` pre-release if it was approved for your environment). Keep the newer audit/exports separately; switching scripts does not undo tenant changes.
+The `v1.5.1` testing pre-release updates Exchange and Teams hashtable syntax for Windows PowerShell 5.1; native validation of the correction is pending. It bundles independently versioned service editions: Exchange `1.4.1`, SharePoint `1.4.0`, and Teams `1.3.1`. To return to the prior operator experience, close the PowerShell window and run the original standalone scripts from a separately extracted, approved ZIP (stable `v1.3.0`, or `v1.4.0` pre-release if it was approved for your environment). Keep the newer audit/exports separately; switching scripts does not undo tenant changes.
 
 ## License
 

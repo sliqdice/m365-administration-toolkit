@@ -48,7 +48,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.4.0'
+$script:ToolVersion = '1.4.1'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -4159,13 +4159,13 @@ function Export-MessageTraceDetails {
         $lastUtc = if ($lastEvent) { Get-MessageTraceDetailUtc $lastEvent } else { [datetime]::MinValue }
         $coverage.Add([pscustomobject]@{
             MessageTraceId = $messageTraceId; MessageId = $messageId; RecipientAddress = $recipient
-            WindowStartUtc = if ($window) { $window.StartUtc.ToString('o') }
-            WindowEndUtc = if ($window) { $window.EndUtc.ToString('o') }
+            WindowStartUtc = $(if ($window) { $window.StartUtc.ToString('o') })
+            WindowEndUtc = $(if ($window) { $window.EndUtc.ToString('o') })
             SearchComplete = $SearchResult.Complete
             DetailStatus = if ($entry) { $entry.Status } else { 'NotRequested' }
             EventCount = $events.Count; LastEvent = Get-SafeProperty $lastEvent 'Event'
-            LastEventUtc = if ($lastUtc -ne [datetime]::MinValue) { $lastUtc.ToString('o') }
-            Error = if ($entry) { $entry.Error }
+            LastEventUtc = $(if ($lastUtc -ne [datetime]::MinValue) { $lastUtc.ToString('o') })
+            Error = $(if ($entry) { $entry.Error })
             SearchIncompleteReason = $SearchResult.IncompleteReason
         })
         foreach ($detail in $events) {
@@ -7072,7 +7072,7 @@ function Get-ExchangeEffectiveGroupMembers {
             # returns ExternalDirectoryObjectId for the same recipient.
             $node.Key = Get-ExchangeRecipientTraversalKey -Recipient ([pscustomobject]@{
                 Identity = $identity
-                ObjectId = if (-not $smtpAddress) { $objectId }
+                ObjectId = $(if (-not $smtpAddress) { $objectId })
             })
         }
         $displayName = ConvertTo-PlainString (Get-SafeProperty $recipient 'DisplayName')
@@ -7493,10 +7493,10 @@ function Get-ExchangeSelectedTraceSections {
             TraceRecipient = Get-SafeProperty $trace 'RecipientAddress'; TraceStatus = Get-SafeProperty $trace 'Status'
             Sender = Get-SafeProperty $trace 'SenderAddress'; SearchComplete = $SearchResult.Complete
             DetailStatus = if ($entry) { $entry.Status } else { 'NotRequested' }
-            DetailObservedAtUtc = if ($entry) { $entry.ObservedAtUtc.ToString('o') }
+            DetailObservedAtUtc = $(if ($entry) { $entry.ObservedAtUtc.ToString('o') })
             EventCount = $events.Count; Events = @($events | ForEach-Object { Get-SafeProperty $_ 'Event' }) -join ' > '
             LastEvent = Get-SafeProperty $last 'Event'
-            LastEventUtc = if ($time -ne [datetime]::MinValue) { $time.ToString('o') }
+            LastEventUtc = $(if ($time -ne [datetime]::MinValue) { $time.ToString('o') })
             Finding = $delivery
         }
     })

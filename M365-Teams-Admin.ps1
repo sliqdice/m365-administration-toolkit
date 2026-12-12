@@ -55,7 +55,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.3.0'
+$script:ToolVersion = '1.3.1'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -2650,7 +2650,7 @@ function Invoke-TeamsVoiceBundleWizard {
         User               = $Target.Identity
         PhoneNumber        = if ($IncludePhone) { $phoneNumber } else { 'No phone-number change' }
         PhoneNumberType    = if ($IncludePhone) { $phoneNumberType } else { '' }
-        CurrentPhoneCategories = if ($IncludePhone) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' }
+        CurrentPhoneCategories = $(if ($IncludePhone) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' })
         TenantDialPlan     = if ($dialPlan) { $dialPlan } else { 'No change' }
         VoiceRoutingPolicy = if ($voiceRouting) { $voiceRouting } else { 'No change' }
         SbaPolicy          = if ($sba) { $sba } else { 'No change' }
@@ -2849,11 +2849,11 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
             CurrentDirect     = if ($null -eq $current) { 'Unavailable' } elseif ($current) { $current } else { 'None (no direct assignment)' }
             CurrentEffective  = Get-SafeProperty $effective 'PolicyName'
             CurrentSource     = Get-SafeProperty $effective 'Source'
-            PlannedChange     = if ($status -eq 'Ready') {
+            PlannedChange     = $(if ($status -eq 'Ready') {
                 if ($current -eq (ConvertTo-TeamsDirectPolicyName $policy.GrantName)) { 'NoChange' }
                 elseif (-not $policy.GrantName) { 'Clear direct (group inheritance may still apply)' }
                 else { 'Assign direct' }
-            }
+            })
             Previous          = $current
             Status            = $status
             Message           = $message
@@ -3043,8 +3043,8 @@ function Invoke-BulkTeamsVoiceAssignment {
             Site              = $site
             VoiceRouteType    = $routeInput
             CurrentLineUri    = if ($target) { Get-SafeProperty $target.Raw 'LineUri' } else { '' }
-            CurrentPhoneCategories = if ($phoneState) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' }
-            PlannedPhone = if ($phoneState -and $status -eq 'Ready') { if ($phoneState.Status -ceq 'Match') { 'NoChange' } else { 'Assign Primary' } }
+            CurrentPhoneCategories = $(if ($phoneState) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' })
+            PlannedPhone = $(if ($phoneState -and $status -eq 'Ready') { if ($phoneState.Status -ceq 'Match') { 'NoChange' } else { 'Assign Primary' } })
             CurrentDialPlan   = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TenantDialPlan') } else { '' }
             CurrentVoiceRoutingPolicy = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'OnlineVoiceRoutingPolicy') } else { '' }
             CurrentSbaPolicy  = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsSurvivableBranchAppliancePolicy') } else { '' }

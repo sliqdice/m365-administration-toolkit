@@ -52,7 +52,7 @@
 
 ## Testing pre-release and stable promotion
 
-Publish `v1.5.0` on GitHub as a testing pre-release, not as the latest stable release. Then run the checks below:
+Publish `v1.5.1` on GitHub as the corrective testing pre-release, not as the latest stable release. The `v1.5.0` Windows PowerShell 5.1 CI jobs stopped while parsing the Exchange script; native validation of the correction is still required. Run the checks below:
 
 1. Run `powershell.exe -NoProfile -NonInteractive -File .\tests\Invoke-OfflineTests.ps1` in Windows PowerShell 5.1, plus the original Windows startup smoke job (parse, module decline/install/failure, profile precedence). A PowerShell 7 offline pass does not replace this gate. The optional real-module workflow is opt-in and must not sign in.
 2. In fresh Windows PowerShell 5.1 sessions with approved modules and fixtures, run the service checklists:
