@@ -12,6 +12,7 @@ Run only `M365-Exchange-Admin.ps1` in a fresh Windows PowerShell 5.1 window.
 - Exit and run the same script again in the same window; confirm the cached directory can be continued or reloaded.
 - Confirm `[0]` exits and `[00]` returns to Exchange Online administration from nested menus.
 - From the main menu, run `[7] Force refresh Exchange recipient directory`; confirm the timestamp changes and the refreshed global cache is reused after relaunching the script in the same window.
+- Repeat with `-QuickLookup`: exact SMTP/GUID hit and miss, a literal external trace address and a trace-ID search must not load the full directory. The first approved name/alias search loads it; the next reuses it.
 
 ## Read-only checks
 
@@ -48,6 +49,15 @@ Use approved, pre-existing fixtures in a test tenant and an account with the **V
 4. From `[1] Manage an Exchange recipient`, select a supported static group, open `[3] Manage membership and ownership`, and choose `[7] View effective recipients (nested)`. Confirm it reuses the selected group without a second search. Test `[0]` to go back and `[00]` to return to Exchange administration in the search and nested menus. On the main-menu report, enter a known user mailbox and confirm it is rejected without a membership lookup.
 5. With an existing directory cache, rerun the report after a separately approved membership change and confirm the report reflects current membership without a directory refresh.
 
+## Selected investigations (future live checks)
+
+1. Use an existing, approved trace more than 48 hours old. Search by trace ID over an interval that contains it, also testing a 30-day search. Verify the selected recipient's detail call uses the containing UTC search interval (maximum ten days). Filter by recipient/status and try both pages of a filtered result; export events and coverage and compare the selected keys. In case exports, verify that no subject, message bodies, full event payloads or rule bodies are required.
+2. For a known static/dynamic path, open main **[8] Investigate group delivery**. Use a single recipient and query current membership without trace first. Cross-check stored DDG results with `Get-DynamicDistributionGroupMember` and filter-preview results with the existing scoped preview; do not trigger a refresh. Try a missing/denied source. On an approved Microsoft 365 Group fixture, compare member and subscriber links separately. Then select an existing historical trace row; if no matching recipient event is found, historical delivery stays unconfirmed.
+3. Use **Trace results [I]**, **User mailbox [6]**, or **Shared mailbox [8]** on authorized test mailboxes. Confirm forwarding destination follows `ForwardingAddress` before `ForwardingSmtpAddress`; preserve both configured values and inspect the mailbox-copy flag separately. Request rule details only for the selected mailbox. Test visible-only and hidden-rule coverage with the module/Exchange roles available to that operator. A trace event or mailbox rule only proves what the queried source exposes.
+4. Use **main [9]** on a room and an equipment mailbox, including a non-English calendar folder. Check booking data against `Get-CalendarProcessing` and the primary calendar with the same read role. Test a denied permission read separately from booking. Export the two inspected resources and confirm there are no resource write options.
+
+Use the minimum Exchange RBAC assignments that expose the needed read commands: recipient reads, Message Trace V2, mailbox/Inbox-rule reads, and resource/calendar reads can have different permissions. Microsoft documents that [Get-InboxRule](https://learn.microsoft.com/en-us/powershell/module/exchangepowershell/get-inboxrule?view=exchange-ps) does not work with Global Reader or View-Only Organization Management. Effective group recipients continues to need only recipient read access. A missing role or optional command must not disable unrelated menus.
+
 ## Controlled write checks
 
 - Grant and revoke a test shared-mailbox delegate permission.
@@ -63,4 +73,4 @@ Use approved, pre-existing fixtures in a test tenant and an account with the **V
 
 - Preflight each Exchange CSV template.
 - Cancel at the final confirmation.
-- Run a small approved test file and verify its result and retry CSV behaviour.
+- Run a small approved test file for each schema and verify results with the step ledger and audit. From **bulk [4]** recheck the ledger, including a pending row. Verify original row numbers, add-before-remove owner execution, no new writes, and a separate report.

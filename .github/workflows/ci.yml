@@ -154,6 +154,18 @@ jobs:
           }
           exit 0
 
+      - name: Run the offline investigation and bulk acceptance tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or
+              $PSVersionTable.PSVersion.Major -ne 5 -or
+              $PSVersionTable.PSVersion.Minor -ne 1) {
+              throw 'This offline validation must run on Windows PowerShell 5.1.'
+          }
+          & .\tests\Invoke-OfflineTests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   real-modules:
     if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_real_modules || inputs.inspect_teams_context) }}
     runs-on: windows-2022

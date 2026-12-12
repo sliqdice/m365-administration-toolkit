@@ -13,7 +13,8 @@ param(
     [string]$ProfilePath = '',
     [switch]$Fresh,
     [switch]$RefreshCache,
-    [switch]$BulkPreviewOnly
+    [switch]$BulkPreviewOnly,
+    [switch]$QuickLookup
 )
 
 Set-StrictMode -Version 2.0
@@ -54,7 +55,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.2.1'
+$script:ToolVersion = '1.3.0'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -315,10 +316,10 @@ function Write-AuditRecord {
         Verified             = $Verified
         CorrelationId        = $CorrelationId
         Details             = $Details
-        ErrorMessage         = $ErrorMessage
+        ErrorMessage         = Protect-EvidenceError $ErrorMessage
     }
 
-    $record | Export-Csv -Path $script:AuditPath -NoTypeInformation -Append -Encoding UTF8
+    $record | Export-Csv -LiteralPath $script:AuditPath -NoTypeInformation -Append -Encoding UTF8 -ErrorAction Stop
 }
 function Confirm-Action {
     param(
@@ -330,6 +331,8 @@ function Confirm-Action {
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
+        if ($answer -eq '00') { Invoke-ToolkitNavigation -Destination TeamsHome }
+        if ($answer -eq '0') { return $false }
         if ([string]::IsNullOrWhiteSpace($answer)) {
             return ($Default -eq 'Yes')
         }
@@ -347,7 +350,6 @@ function Assert-TeamsCommands {
         'Connect-MicrosoftTeams',
         'Get-CsTenant',
         'Get-CsOnlineUser',
-        'Get-CsUserPolicyAssignment',
         'Get-CsTeamsMeetingPolicy',
         'Grant-CsTeamsMeetingPolicy',
         'Get-CsPhoneNumberAssignment',
@@ -660,10 +662,12 @@ function Initialize-TeamsPolicyDirectory {
         return $true
     }
 
+    if ($QuickLookup -and -not (Confirm-Action -Prompt 'Load the Teams policy directory for this action?' -Default No)) { return $false }
     Reload-TeamsPolicyDirectory | Out-Null
     return $true
 }
 function Show-TeamsPolicyDirectory {
+    if (-not (Initialize-TeamsPolicyDirectory)) { return }
     $cache = $script:TeamsPolicyCache
     Write-Host ''
     Write-Host 'Current Microsoft Teams policy directory' -ForegroundColor Cyan
@@ -792,14 +796,18 @@ function Initialize-TeamsUserDirectoryIndexes {
         if ($upn -and -not $script:TeamsUserIndexByUpn.ContainsKey($upn.ToLowerInvariant())) {
             $script:TeamsUserIndexByUpn[$upn.ToLowerInvariant()] = $user
         }
-        if ($alias -and -not $script:TeamsUserIndexByAlias.ContainsKey($alias.ToLowerInvariant())) {
-            $script:TeamsUserIndexByAlias[$alias.ToLowerInvariant()] = $user
+        if ($alias) {
+            $key = $alias.ToLowerInvariant()
+            if ($script:TeamsUserIndexByAlias.ContainsKey($key)) { $script:TeamsUserIndexByAlias[$key] = $null }
+            else { $script:TeamsUserIndexByAlias[$key] = $user }
         }
         if ($objectId -and -not $script:TeamsUserIndexByObjectId.ContainsKey($objectId.ToLowerInvariant())) {
             $script:TeamsUserIndexByObjectId[$objectId.ToLowerInvariant()] = $user
         }
-        if ($sipAddress -and -not $script:TeamsUserIndexBySipAddress.ContainsKey($sipAddress.ToLowerInvariant())) {
-            $script:TeamsUserIndexBySipAddress[$sipAddress.ToLowerInvariant()] = $user
+        if ($sipAddress) {
+            $key = $sipAddress.ToLowerInvariant()
+            if ($script:TeamsUserIndexBySipAddress.ContainsKey($key)) { $script:TeamsUserIndexBySipAddress[$key] = $null }
+            else { $script:TeamsUserIndexBySipAddress[$key] = $user }
         }
     }
 }
@@ -823,9 +831,12 @@ function New-TeamsUserDirectoryCacheSnapshot {
 
     $users = @(Invoke-ReadWithRetry -Operation 'Teams searchable user-directory read' -ScriptBlock {
         Get-CompleteTeamsUserDirectory -Properties 'SipAddress' -SkipUserPolicies
-    })
+    } | Where-Object { $null -ne $_ })
     if ($users.Count -eq 0) {
         throw 'The Microsoft Teams user directory returned no users.'
+    }
+    if (@($users | Where-Object { -not (Get-SafeProperty $_ 'UserPrincipalName') }).Count) {
+        throw 'The user directory returned an incomplete identity projection. No cache was saved.'
     }
 
     $cache = [pscustomobject]@{
@@ -865,6 +876,7 @@ function Ensure-TeamsUserDirectory {
         return $true
     }
 
+    if ($QuickLookup -and -not (Confirm-Action -Prompt 'Load the Teams user directory to search by name or alias?' -Default No)) { return $false }
     Reload-TeamsUserDirectory | Out-Null
     return $true
 }
@@ -900,7 +912,7 @@ function Resolve-TeamsUser {
     # initialize the directory, exact UPN/SIP/GUID operations still remain
     # available through one targeted live lookup instead of forcing a full
     # tenant-wide user read.
-    if ($script:TeamsUserDirectory -and @($script:TeamsUserDirectory).Count -gt 0) {
+    if (-not ($QuickLookup -and $isExactIdentityInput) -and $script:TeamsUserDirectory -and @($script:TeamsUserDirectory).Count -gt 0) {
         $cachedExactUser = Get-CachedExactTeamsUser -SearchText $query
         if ($cachedExactUser) {
             return (New-TeamsTargetFromOnlineUser -User $cachedExactUser -RequestedIdentity $SearchText)
@@ -912,12 +924,13 @@ function Resolve-TeamsUser {
     # targeted live lookup before reporting that the identity does not exist.
     if ($isExactIdentityInput) {
         try {
-            $exactUser = Invoke-ReadWithRetry -Operation ("Exact Teams user lookup for {0}" -f $query) -MaximumAttempts 2 -ScriptBlock {
+            $exactUsers = @(Invoke-ReadWithRetry -Operation ("Exact Teams user lookup for {0}" -f $query) -MaximumAttempts 2 -ScriptBlock {
                 Get-CsOnlineUser -Identity $query -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+            if ($exactUsers.Count -eq 1 -and (Get-SafeProperty $exactUsers[0] 'UserPrincipalName')) {
+                return (New-TeamsTargetFromOnlineUser -User $exactUsers[0] -RequestedIdentity $SearchText)
             }
-            if ($exactUser) {
-                return (New-TeamsTargetFromOnlineUser -User $exactUser -RequestedIdentity $SearchText)
-            }
+            if ($exactUsers.Count -gt 1) { Write-Warning 'The exact lookup returned multiple users. Use a unique object ID or explicitly search by name.'; return $null }
         }
         catch {
             if (Test-TransientError -ErrorRecord $_) { throw }
@@ -925,14 +938,14 @@ function Resolve-TeamsUser {
             $isNotFoundError = $errorText -match '(?i)(not found|cannot be found|could not be found|does not exist|no (?:matching )?(?:Microsoft Teams |Teams )?user)'
             if (-not $isNotFoundError) { throw }
         }
-        Write-Warning ("No Microsoft Teams user was found for the exact identity '{0}'." -f $SearchText)
+        Write-Warning ("No Microsoft Teams user was found for the exact identity '{0}'. Enter a name or alias to explicitly search the directory." -f $SearchText)
         return $null
     }
 
     # Partial display-name/alias searches depend on the searchable directory.
     # Startup normally initializes it; this retry path is only for a previous
     # startup load failure or an invalidated cache.
-    Ensure-TeamsUserDirectory | Out-Null
+    if (-not (Ensure-TeamsUserDirectory)) { return $null }
 
     $cachedExactUser = Get-CachedExactTeamsUser -SearchText $query
     if ($cachedExactUser) {
@@ -989,6 +1002,7 @@ function Resolve-TeamsUser {
     Write-Host '[0] Cancel'
     while ($true) {
         $selectionText = (Read-Host 'Select Teams user').Trim()
+        if ($selectionText -eq '00') { Invoke-ToolkitNavigation -Destination TeamsHome }
         if ($selectionText -eq '0') { return $null }
         if ($selectionText -match '^(?i:R)$') { return $null }
         $selection = 0
@@ -1029,7 +1043,7 @@ function Resolve-TeamsUserByPhoneNumber {
     $assignments = @(Invoke-ReadWithRetry -Operation ("Teams phone-number lookup for {0}" -f $PhoneNumber) -ScriptBlock {
         @(Get-CsPhoneNumberAssignment -TelephoneNumber $PhoneNumber -ErrorAction Stop)
     } | Where-Object {
-        $returnedNumber = ConvertTo-PlainString (Get-SafeProperty $_ 'TelephoneNumber')
+        $returnedNumber = (Get-TeamsPhoneAssignmentRecord $_).PhoneNumber
         $returnedNumber -and $returnedNumber.Equals($PhoneNumber, [System.StringComparison]::OrdinalIgnoreCase)
     })
 
@@ -1078,9 +1092,11 @@ function Resolve-TeamsUserByPhoneNumber {
     }
 
     try {
-        $teamsUser = Invoke-ReadWithRetry -Operation ("Teams user lookup for phone-number target {0}" -f $assignedTargetId) -ScriptBlock {
+        $users = @(Invoke-ReadWithRetry -Operation ("Teams user lookup for phone-number target {0}" -f $assignedTargetId) -ScriptBlock {
             Get-CsOnlineUser -Identity $assignedTargetId -ErrorAction Stop
-        }
+        } | Where-Object { $null -ne $_ })
+        if ($users.Count -ne 1 -or -not (Get-SafeProperty $users[0] 'UserPrincipalName')) { throw 'The exact phone target did not return one manageable user.' }
+        $teamsUser = $users[0]
     }
     catch {
         throw ("{0} is assigned to target {1}, but Microsoft Teams did not return a manageable user. It may be a resource account or an unsupported target. Details: {2}" -f $PhoneNumber, $assignedTargetId, (Get-ExceptionText $_))
@@ -1137,67 +1153,376 @@ function Show-CurrentTeamsUserBanner {
     Write-Host ''
     Write-Host ("Currently managing Teams user: {0} <{1}>" -f $Target.DisplayName, $Target.Identity) -ForegroundColor Cyan
 }
-function Get-TeamsPolicyAssignmentSummary {
+function ConvertTo-TeamsPolicyAssignmentSummary {
     param(
-        [Parameter(Mandatory = $true)][string]$Identity,
-        [Parameter(Mandatory = $true)][string]$PolicyType
+        [string]$PolicyType,
+        [AllowEmptyCollection()][object[]]$Assignments,
+        [string]$ErrorText = ''
     )
-
-    try {
-        $assignment = Invoke-ReadWithRetry -Operation ("{0} assignment read for {1}" -f $PolicyType, $Identity) -ScriptBlock {
-            Get-CsUserPolicyAssignment -Identity $Identity -PolicyType $PolicyType -ErrorAction Stop
-        }
-        $policyName = ConvertTo-PlainString (Get-SafeProperty $assignment 'PolicyName')
-        $sources = New-Object System.Collections.Generic.List[string]
-        foreach ($source in @((Get-SafeProperty $assignment 'PolicySource'))) {
-            if ($null -eq $source) { continue }
-            $assignmentType = ConvertTo-PlainString (Get-SafeProperty $source 'AssignmentType')
-            $sourcePolicy = ConvertTo-PlainString (Get-SafeProperty $source 'PolicyName')
-            $reference = ConvertTo-PlainString (Get-SafeProperty $source 'Reference')
-            $sourceText = if ($assignmentType) { $assignmentType } else { 'Assignment' }
-            if ($sourcePolicy) { $sourceText = '{0}: {1}' -f $sourceText, $sourcePolicy }
-            if ($reference) { $sourceText = '{0} ({1})' -f $sourceText, $reference }
-            $sources.Add($sourceText)
-        }
-
-        if (-not $policyName) { $policyName = 'Global / no direct or group assignment returned' }
+    if ($ErrorText -or $Assignments.Count -gt 1 -or ($Assignments.Count -eq 1 -and -not (Get-SafeProperty $Assignments[0] 'PolicyName'))) {
+        if (-not $ErrorText) { $ErrorText = 'Teams did not return one usable effective-policy record for this type.' }
         return [pscustomobject]@{
-            PolicyType = $PolicyType
-            PolicyName = $policyName
-            Source     = if ($sources.Count -gt 0) { $sources -join '; ' } else { 'Tenant or system Global default' }
+            PolicyType = $PolicyType; PolicyName = 'Unavailable'; Source = $ErrorText
+            Status = 'Unavailable'; Reason = $ErrorText; SourceItems = @()
+        }
+    }
+    # A successfully queried, supported policy type with no effective record means the
+    # tenant or system default; an error or untyped projection does not.
+    if (-not $Assignments.Count) {
+        return [pscustomobject]@{ PolicyType = $PolicyType; PolicyName = 'Global'; Source = 'Tenant or system Global default'
+            Status = 'Complete'; Reason = ''; SourceItems = @('Tenant or system Global default') }
+    }
+    $assignment = $Assignments[0]
+    $policyName = ConvertTo-TeamsPolicyName (Get-SafeProperty $assignment 'PolicyName')
+    $sources = @(foreach ($source in @(Get-SafeProperty $assignment 'PolicySource')) {
+        $assignmentType = ConvertTo-PlainString (Get-SafeProperty $source 'AssignmentType')
+        if (-not $assignmentType) { continue }
+        $sourcePolicy = ConvertTo-TeamsPolicyName (Get-SafeProperty $source 'PolicyName')
+        $reference = ConvertTo-PlainString (Get-SafeProperty $source 'Reference')
+        $sourceText = $assignmentType
+        if ($sourcePolicy) { $sourceText = '{0}: {1}' -f $sourceText, $sourcePolicy }
+        if ($reference) { $sourceText = '{0} ({1})' -f $sourceText, $reference }
+        $sourceText
+    })
+    return [pscustomobject]@{
+        PolicyType = $PolicyType; PolicyName = $policyName; Source = if ($sources.Count) { $sources -join '; ' } else { 'Source not returned' }
+        Status = if ($sources.Count) { 'Complete' } else { 'Partial' }; Reason = if (-not $sources.Count) { 'Teams did not expose the assignment source.' } else { '' }
+        SourceItems = $sources
+    }
+}
+function Get-TeamsPolicyAssignmentSummary {
+    param([string]$Identity, [string]$PolicyType)
+    try {
+        $command = Get-Command Get-CsUserPolicyAssignment -ErrorAction SilentlyContinue
+        if (-not $command -or -not $command.Parameters.ContainsKey('PolicyType')) { throw 'Filtered Get-CsUserPolicyAssignment is unavailable.' }
+        $assignments = @(Invoke-ReadWithRetry -Operation "$PolicyType assignment read" -ScriptBlock {
+            Get-CsUserPolicyAssignment -Identity $Identity -PolicyType $PolicyType -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        return (ConvertTo-TeamsPolicyAssignmentSummary $PolicyType $assignments)
+    }
+    catch { return (ConvertTo-TeamsPolicyAssignmentSummary $PolicyType @() (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Get-TeamsPolicyAssignmentIndex {
+    param([string]$Identity,[string[]]$PolicyTypes)
+    $index = @{}
+    try {
+        $command = Get-Command Get-CsUserPolicyAssignment -ErrorAction SilentlyContinue
+        if (-not $command -or -not $command.Parameters.ContainsKey('Identity')) { throw 'Get-CsUserPolicyAssignment is not available.' }
+        $unfiltered = @($command.ParameterSets | Where-Object {
+            @($_.Parameters | Where-Object { $_.Name -eq 'Identity' }).Count -and
+            -not @($_.Parameters | Where-Object { $_.Name -eq 'PolicyType' -and $_.IsMandatory }).Count
+        }).Count -gt 0
+        if (-not $unfiltered) {
+            foreach ($type in $PolicyTypes) { $index[$type] = Get-TeamsPolicyAssignmentSummary -Identity $Identity -PolicyType $type }
+            return $index
+        }
+        $rawIndex = @{}
+        $assignments = @(Invoke-ReadWithRetry -Operation 'Read all policy assignments for one Teams user' -ScriptBlock {
+            Get-CsUserPolicyAssignment -Identity $Identity -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        foreach ($record in $assignments) {
+            $policyType = ConvertTo-PlainString (Get-SafeProperty $record 'PolicyType')
+            if (-not $policyType) { throw 'The policy list returned a record without PolicyType; coverage cannot be established.' }
+            if (-not $rawIndex.ContainsKey($policyType)) { $rawIndex[$policyType] = New-Object System.Collections.Generic.List[object] }
+            $rawIndex[$policyType].Add($record)
+        }
+        foreach ($type in $PolicyTypes) {
+            if ($rawIndex.ContainsKey($type)) { $index[$type] = ConvertTo-TeamsPolicyAssignmentSummary $type $rawIndex[$type].ToArray() }
+            elseif ($type -ne 'TeamsMeetingPolicy') {
+                $index[$type] = ConvertTo-TeamsPolicyAssignmentSummary $type @() 'Teams did not return effective evidence for this policy type in the all-policy read.'
+            }
+            else { $index[$type] = ConvertTo-TeamsPolicyAssignmentSummary $type @() }
         }
     }
     catch {
-        return [pscustomobject]@{
-            PolicyType = $PolicyType
-            PolicyName = 'Unavailable'
-            Source     = Get-ExceptionText $_
+        $reason = Protect-EvidenceError (Get-ExceptionText $_)
+        foreach ($type in $PolicyTypes) { $index[$type] = ConvertTo-TeamsPolicyAssignmentSummary $type @() $reason }
+    }
+    return $index
+}
+function Protect-EvidenceError {
+    param([string]$Text)
+    $clean = $Text -replace '(?i)\b(Bearer|Basic|Negotiate)\s+\S+', '$1 [redacted]' `
+        -replace '(?i)(\b(?:access_token|refresh_token|id_token|client_secret|password|authorization|cookie|sig)\b["'']?\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^\s,;&]+)', '$1[redacted]' `
+        -replace '[\x00-\x1f\x7f]+', ' '
+    return $clean.Substring(0, [Math]::Min($clean.Length, 500))
+}
+function Get-ToolkitLedgerColumns {
+    return @('SchemaVersion','Service','TenantKey','ToolVersion','BatchId','TicketRef','RowNumber','CorrelationId','Operation','Step',
+        'TargetId','TargetIdentity','SubjectId','SubjectIdentity','Previous','Requested','Observed','WriteAccepted','Verified','Result','Reason','ObservedAtUtc')
+}
+function Test-ToolkitGuid {
+    param([string]$Value)
+    $id = [guid]::Empty
+    return ([guid]::TryParseExact($Value, 'D', [ref]$id) -and $id -ne [guid]::Empty)
+}
+function Get-ToolkitTenantKey {
+    if (-not (Test-ToolkitGuid $script:TeamsTenantId)) { throw 'The connected Teams tenant ID is not verified. Reconnect before applying or rechecking a batch.' }
+    return $script:TeamsTenantId.ToLowerInvariant()
+}
+function New-ToolkitBatch {
+    $tenantKey = Get-ToolkitTenantKey
+    $ticket = (Read-Host 'Optional ticket reference (Enter to skip; 0 to cancel)').Trim()
+    if ($ticket -eq '0') { return }
+    if ($ticket -eq '00') { Invoke-ToolkitNavigation -Destination TeamsHome }
+    if ($ticket -and $ticket -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') { throw 'Ticket reference must be 1–40 letters, digits, dots, underscores, slashes or dashes.' }
+    return @{ Id = [guid]::NewGuid().ToString(); Ticket = $ticket; TenantKey = $tenantKey; Rows = New-Object System.Collections.Generic.List[object] }
+}
+function ConvertTo-ToolkitLedgerValue {
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    return (ConvertTo-Json -InputObject $Value -Compress -Depth 4)
+}
+function ConvertFrom-ToolkitLedgerValue {
+    param([string]$Value)
+    $parsed = ConvertFrom-Json -InputObject ('{"value":' + $Value + '}') -ErrorAction Stop
+    if ((ConvertTo-ToolkitLedgerValue $parsed.value) -cne $Value) { throw 'Noncanonical state value.' }
+    return $parsed.value
+}
+function Export-ToolkitEvidenceCsv {
+    param([string]$LiteralPath, [string[]]$Columns, [AllowEmptyCollection()][object[]]$Rows = @())
+    $data = @($Rows | Where-Object { $null -ne $_ })
+    if ($data.Count) {
+        $data | Select-Object -Property $Columns | Export-Csv -LiteralPath $LiteralPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    }
+    else { ('"' + ($Columns -join '","') + '"') | Set-Content -LiteralPath $LiteralPath -Encoding UTF8 -ErrorAction Stop }
+}
+function Get-ToolkitExportPath {
+    param([string]$Prefix)
+    Initialize-OutputDirectories
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $path = Join-Path $script:ExportDirectory "$Prefix-$stamp.csv"
+    $index = 0
+    while (Test-Path -LiteralPath $path) { $index++; $path = Join-Path $script:ExportDirectory "$Prefix-$stamp-$index.csv" }
+    return $path
+}
+function Add-ToolkitBatchStep {
+    param($Batch, [int]$RowNumber, [string]$Operation, [string]$Step, $Target, $Outcome, [string]$AuditAction)
+    $record = [pscustomobject][ordered]@{
+        SchemaVersion = '1'; Service = $script:CurrentService; TenantKey = $Batch.TenantKey; ToolVersion = $script:ToolVersion
+        BatchId = $Batch.Id; TicketRef = $Batch.Ticket; RowNumber = $RowNumber; CorrelationId = $Outcome.CorrelationId
+        Operation = $Operation; Step = $Step; TargetId = $Target.ObjectId; TargetIdentity = $Target.Identity
+        SubjectId = ''; SubjectIdentity = ''
+        Previous = ConvertTo-ToolkitLedgerValue $Outcome.Previous; Requested = ConvertTo-ToolkitLedgerValue $Outcome.Requested
+        Observed = ConvertTo-ToolkitLedgerValue $Outcome.Observed; WriteAccepted = $Outcome.WriteAccepted; Verified = $Outcome.Verified
+        Result = $Outcome.Result; Reason = Protect-EvidenceError $Outcome.Reason; ObservedAtUtc = ([datetimeoffset]$Outcome.ObservedAtUtc).ToString('o')
+    }
+    $Batch.Rows.Add($record)
+    $details = "BatchId=$($Batch.Id);RowNumber=$RowNumber;Step=$Step"
+    if ($Batch.Ticket) { $details += ";TicketRef=$($Batch.Ticket)" }
+    try {
+        Write-AuditRecord -Action $AuditAction -Target $Target -Permission $Step -PreviousState $Outcome.Previous `
+            -RequestedState $Outcome.Requested -Result $Outcome.Result -Verified $Outcome.Verified -CorrelationId $Outcome.CorrelationId `
+            -Details $details -ErrorMessage $record.Reason
+    }
+    catch { Write-Warning ('Audit append failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Export-ToolkitBatch {
+    param($Batch)
+    try {
+        $path = Get-ToolkitExportPath "Batch-Steps-v1-$($Batch.Id)"
+        Export-ToolkitEvidenceCsv -LiteralPath $path -Columns (Get-ToolkitLedgerColumns) -Rows $Batch.Rows.ToArray()
+        Write-Host ("Batch step ledger: {0}" -f $path)
+    }
+    catch { Write-Warning ('Step-ledger export failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Import-ToolkitBatchLedger {
+    param([string]$Path)
+    $tenant = Get-ToolkitTenantKey
+    $columns = @(Get-ToolkitLedgerColumns)
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)
+    if ($lines.Count -lt 2 -or $lines[0] -cne ('"' + ($columns -join '","') + '"')) {
+        throw 'Use a Batch-Steps-v1 ledger exported by this toolkit, not an input, preview, summary or legacy CSV.'
+    }
+    $shape = '^{0}(?:,{0}){{{1}}}$' -f '(?:"(?:[^"\r\n]|"")*")?', ($columns.Count - 1)
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -cnotmatch $shape) { throw "Malformed step-ledger CSV record at physical line $($i + 1)." }
+    }
+    $rows = @($lines | ConvertFrom-Csv)
+    $batchId = $rows[0].BatchId
+    $correlations = @{}; $steps = @{}; $rowKeys = @{}
+    foreach ($row in $rows) {
+        [int]$number = 0
+        [datetimeoffset]$timestamp = [datetimeoffset]::MinValue
+        if ($row.SchemaVersion -cne '1' -or $row.Service -cne $script:CurrentService -or $row.TenantKey -cne $tenant -or
+            $row.BatchId -cne $batchId -or -not (Test-ToolkitGuid $batchId) -or -not (Test-ToolkitGuid $row.CorrelationId) -or
+            $correlations.ContainsKey($row.CorrelationId) -or -not [int]::TryParse($row.RowNumber, [ref]$number) -or $number -lt 2 -or
+            -not $row.ToolVersion -or $row.TicketRef -cne $rows[0].TicketRef -or $row.Operation -cne $rows[0].Operation -or
+            ($row.TicketRef -and $row.TicketRef -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') -or
+            -not [datetimeoffset]::TryParseExact($row.ObservedAtUtc, 'o', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$timestamp) -or $timestamp.Offset.Ticks -ne 0 -or
+            $row.Result -cnotin @('NoChange','Success','SuccessAfterVerification','PendingPropagation','VerificationFailed','Failed','NotAttempted','Cancelled') -or
+            $row.Verified -cnotin @('True','False') -or $row.WriteAccepted -cnotin @('','True','False') -or
+            (($row.Verified -ceq 'True') -ne ($row.Result -cin @('NoChange','Success','SuccessAfterVerification')))) {
+            throw 'Invalid or mixed step ledger: check schema, service, connected tenant, batch ID, correlation, row and outcome fields.'
+        }
+        $stepKey = "$number|$($row.Step)"
+        $rowKey = "$($row.TargetId)|$($row.TargetIdentity)"
+        if ($steps.ContainsKey($stepKey) -or ($rowKeys.ContainsKey($number) -and $rowKeys[$number] -cne $rowKey)) { throw 'Duplicate step or inconsistent target in one source row.' }
+        $correlations[$row.CorrelationId] = $true; $steps[$stepKey] = $true; $rowKeys[$number] = $rowKey
+        try {
+            $requested = ConvertFrom-ToolkitLedgerValue $row.Requested
+            $previous = ConvertFrom-ToolkitLedgerValue $row.Previous
+            $observed = ConvertFrom-ToolkitLedgerValue $row.Observed
+            Assert-ToolkitLedgerStep -Row $row -Requested $requested -Previous $previous -Observed $observed
+        }
+        catch { throw ("Invalid step or recorded value at source row {0}: {1}" -f $number, (Protect-EvidenceError (Get-ExceptionText $_))) }
+        $row | Add-Member NoteProperty RequestedValue $requested
+    }
+    return $rows
+}
+function Invoke-ToolkitBatchRecheck {
+    param([string]$Path, [switch]$IncludeVerified)
+    $original = @(Import-ToolkitBatchLedger $Path)
+    $steps = @($original | Where-Object { $IncludeVerified -or $_.Verified -eq 'False' })
+    $cache = @{}
+    $rows = @(foreach ($step in $steps) {
+        $value = $null; $reason = ''
+        try {
+            $live = Get-ToolkitLiveBatchState -Row $step -Cache $cache
+            $value = $live.Value; $reason = $live.Reason; $status = $live.Status
+        }
+        catch { $status = 'Unavailable'; $reason = Get-ExceptionText $_ }
+        [pscustomobject][ordered]@{
+            BatchId = $step.BatchId; Service = $step.Service; TenantKey = $step.TenantKey; RowNumber = $step.RowNumber
+            CorrelationId = $step.CorrelationId; Operation = $step.Operation; Step = $step.Step; TargetIdentity = $step.TargetIdentity
+            SubjectIdentity = $step.SubjectIdentity; Requested = $step.Requested; OriginalResult = $step.Result
+            CurrentObserved = ConvertTo-ToolkitLedgerValue $value; RecheckStatus = $status
+            Reason = Protect-EvidenceError $reason; ObservedAtUtc = [datetime]::UtcNow.ToString('o')
+            ObservedAtLocal = [datetimeoffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    })
+    $outPath = Get-ToolkitExportPath "Batch-Recheck-$($original[0].BatchId)"
+    Export-ToolkitEvidenceCsv -LiteralPath $outPath -Rows $rows -Columns @('BatchId','Service','TenantKey','RowNumber','CorrelationId',
+        'Operation','Step','TargetIdentity','SubjectIdentity','Requested','OriginalResult','CurrentObserved','RecheckStatus','Reason','ObservedAtUtc','ObservedAtLocal')
+    $rows | Format-Table RowNumber, Step, OriginalResult, CurrentObserved, RecheckStatus, Reason -Wrap | Out-Host
+    Write-Host ("Rechecked {0} of {1} step(s). Current state does not establish the cause of the change. New report: {2}" -f $rows.Count,$original.Count,$outPath)
+    return $outPath
+}
+function Invoke-ToolkitBatchRecheckMenu {
+    $path = Read-TeamsCsvPath -Purpose 'recheck an existing Batch-Steps-v1 ledger (read-only)'
+    if (-not $path) { return }
+    $all = Confirm-Action -Prompt 'Include previously verified steps? No means unresolved steps only' -Default No
+    Invoke-ToolkitBatchRecheck -Path $path -IncludeVerified:$all | Out-Null
+}
+function Assert-ToolkitLedgerStep {
+    param($Row, $Requested, $Previous, $Observed)
+    $allowed = switch -CaseSensitive ($Row.Operation) {
+        'TeamsMeetingPolicy' { @('TeamsMeetingPolicy') }
+        'TeamsVoice' { @('PrimaryPhoneNumber','TenantDialPlan','OnlineVoiceRoutingPolicy','TeamsSurvivableBranchAppliancePolicy') }
+    }
+    if ($Row.Step -cnotin $allowed) { throw 'Unknown Teams operation/step pair.' }
+    if (($Row.TargetIdentity -notmatch '^[^@\s|,]+@[^@\s|,]+\.[^@\s|,]+$' -and -not (Test-ToolkitGuid $Row.TargetIdentity)) -or
+        ($Row.TargetId -and -not (Test-ToolkitGuid $Row.TargetId)) -or $Row.SubjectId -or $Row.SubjectIdentity) {
+        throw 'Expected one Teams UPN or object GUID, with no separate subject.'
+    }
+    if ($null -eq $Requested) { throw 'Missing requested Teams state.' }
+    if ($Row.Step -eq 'PrimaryPhoneNumber') {
+        if ($Requested -isnot [string] -or $Requested -notmatch '^\+[1-9][0-9]{6,14}(;ext=[0-9]{1,10})?\|(DirectRouting|CallingPlan|OperatorConnect)\|Primary$') {
+            throw 'Expected canonical E.164[;ext=...]|type|Primary.'
+        }
+        foreach ($state in @($Previous,$Observed)) {
+            if ($null -ne $state -and ($state -isnot [string] -or ($state -and $state -notmatch '^\+[1-9][0-9]{6,14}(;ext=[0-9]{1,10})?\|[A-Za-z]+\|[A-Za-z]+$'))) {
+                throw 'Invalid recorded phone state.'
+            }
         }
     }
+    else {
+        foreach ($state in @($Requested,$Previous,$Observed)) {
+            if ($null -ne $state -and ($state -isnot [string] -or $state -match '[\x00-\x1f\x7f]' -or $state.Length -gt 256 -or
+                $state -match '^(?i:Tag:|Global$)' -or $state -cne $state.Trim())) { throw 'Invalid canonical Teams policy name.' }
+        }
+    }
+}
+function Get-ToolkitLiveBatchState {
+    param($Row,[hashtable]$Cache)
+    $key = "$($Row.TargetIdentity)|$($Row.TargetId)"
+    if (-not $Cache.ContainsKey($key)) {
+        try {
+            $users = @(Invoke-ReadWithRetry -Operation 'Read prior Teams target' -ScriptBlock {
+                Get-CsOnlineUser -Identity $Row.TargetIdentity -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+        }
+        catch {
+            if ((Get-ExceptionText $_) -notmatch '(?i)(not found|cannot be found|could not be found|does not exist|no (?:matching )?(?:Microsoft Teams |Teams )?user)') { throw }
+            $users = @()
+        }
+        if (-not $users.Count -and $Row.TargetId -and $Row.TargetId -ine $Row.TargetIdentity) {
+            $users = @(Invoke-ReadWithRetry -Operation 'Read prior Teams target by stable ID' -ScriptBlock {
+                Get-CsOnlineUser -Identity $Row.TargetId -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+        }
+        if ($users.Count -ne 1) { throw 'Exactly one live Teams user was not returned.' }
+        $target = New-TeamsTargetFromOnlineUser $users[0] $Row.TargetIdentity
+        if ($Row.TargetId -and -not $target.ObjectId) { throw 'The expected stable ID was not exposed by the live read.' }
+        $Cache[$key] = $target
+    }
+    $target = $Cache[$key]
+    if ($Row.TargetId -and $Row.TargetId -ine $target.ObjectId) { return @{ Value=$null; Status='IdentityMismatch'; Reason='The selected address now identifies a different Teams user.' } }
+    if ($Row.Step -eq 'PrimaryPhoneNumber') {
+        $parts = $Row.RequestedValue -split '\|'
+        $assignments = @(Invoke-ReadWithRetry -Operation 'Read prior Teams phone assignment' -ScriptBlock {
+            Get-CsPhoneNumberAssignment -AssignedPstnTargetId $target.Identity -ErrorAction Stop
+        })
+        $state = Get-TeamsPrimaryPhoneState $target $parts[0] $parts[1] $assignments
+        $recheckStatus = switch -CaseSensitive ($state.Status) {
+            'Match' { 'NowMatches' }
+            'IdentityMismatch' { 'IdentityMismatch' }
+            { $_ -cin @('Different', 'Conflict') } { 'StillDifferent' }
+            default { 'Unavailable' }
+        }
+        return @{ Value=$state.State; Status=$recheckStatus; Reason=$state.Reason }
+    }
+    $value = Get-TeamsDirectPolicyValue $target.Raw $Row.Step
+    $reason = if ($Row.Step -eq 'TeamsMeetingPolicy') { 'Direct assignment only; an effective group policy may still apply.' } else { '' }
+    $recheckStatus = if ((ConvertTo-ToolkitLedgerValue $value) -ieq $Row.Requested) { 'NowMatches' } else { 'StillDifferent' }
+    return @{ Value=$value; Status=$recheckStatus; Reason=$reason }
+}
+function Get-LiveTeamsSelectedUser {
+    param($Target)
+
+    $users = @(Invoke-ReadWithRetry -Operation ("Read the selected Teams user {0}" -f $Target.Identity) -ScriptBlock {
+        Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop
+    } | Where-Object { $null -ne $_ })
+    if ($users.Count -ne 1) { throw 'Teams did not return one live user for the selected identity.' }
+    $user = $users[0]
+    $objectId = Get-TeamsOnlineUserObjectId $user
+    if ($Target.ObjectId -and $Target.ObjectId -ine $objectId) {
+        if ($objectId) { throw 'Teams user identity mismatch: the selected identity now resolves to a different object. Resolve the user again.' }
+        throw 'The selected Teams stable identity could not be confirmed.'
+    }
+    return $user
 }
 function Get-TeamsUserConfiguration {
     param([Parameter(Mandatory = $true)]$Target)
 
-    $user = Invoke-ReadWithRetry -Operation ("Teams configuration read for {0}" -f $Target.Identity) -ScriptBlock {
-        Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop
-    }
+    $user = Get-LiveTeamsSelectedUser $Target
     $phoneAssignments = @()
+    $phoneStatus = 'Complete'
+    $phoneError = ''
     try {
+        if (-not (Get-Command Get-CsPhoneNumberAssignment -ErrorAction SilentlyContinue)) { throw 'Get-CsPhoneNumberAssignment is unavailable.' }
         $phoneAssignments = @(Invoke-ReadWithRetry -Operation ("Teams phone-number read for {0}" -f $Target.Identity) -ScriptBlock {
             Get-CsPhoneNumberAssignment -AssignedPstnTargetId $Target.Identity -ErrorAction Stop
-        })
+        } | Where-Object { $null -ne $_ })
     }
     catch {
-        Write-Warning ("Phone-number assignment could not be read: {0}" -f (Get-ExceptionText $_))
+        $phoneStatus = 'Unavailable'
+        $phoneError = Protect-EvidenceError (Get-ExceptionText $_)
     }
 
-    $meeting = Get-TeamsPolicyAssignmentSummary -Identity $Target.Identity -PolicyType 'TeamsMeetingPolicy'
-    $dialPlan = Get-TeamsPolicyAssignmentSummary -Identity $Target.Identity -PolicyType 'TenantDialPlan'
-    $voiceRouting = Get-TeamsPolicyAssignmentSummary -Identity $Target.Identity -PolicyType 'OnlineVoiceRoutingPolicy'
+    $policyIndex = Get-TeamsPolicyAssignmentIndex -Identity $Target.Identity -PolicyTypes @('TeamsMeetingPolicy','TenantDialPlan','OnlineVoiceRoutingPolicy','CallingLineIdentity')
+    $meeting = $policyIndex.TeamsMeetingPolicy
+    $dialPlan = $policyIndex.TenantDialPlan
+    $voiceRouting = $policyIndex.OnlineVoiceRoutingPolicy
 
     return [pscustomobject]@{
         RawUser                    = $user
         PhoneAssignments           = @($phoneAssignments)
+        PhoneStatus                = $phoneStatus
+        PhoneReason                = $phoneError
+        Policies                   = $policyIndex
+        ObservedAtUtc              = [datetime]::UtcNow
         MeetingDirect              = ConvertTo-TeamsPolicyName (Get-SafeProperty $user 'TeamsMeetingPolicy')
         MeetingEffective           = $meeting.PolicyName
         MeetingSource              = $meeting.Source
@@ -1218,11 +1543,14 @@ function Show-TeamsUserConfiguration {
     param([Parameter(Mandatory = $true)]$Target)
 
     $configuration = Get-TeamsUserConfiguration -Target $Target
-    $phoneText = @($configuration.PhoneAssignments | ForEach-Object {
+    $phoneText = if ($configuration.PhoneStatus -ne 'Complete') { 'Unavailable: ' + $configuration.PhoneReason }
+    elseif (-not $configuration.PhoneAssignments.Count) { 'No assigned number returned' }
+    else { @($configuration.PhoneAssignments | ForEach-Object {
         $number = ConvertTo-PlainString (Get-SafeProperty $_ 'TelephoneNumber')
         $type = ConvertTo-PlainString (Get-SafeProperty $_ 'NumberType')
-        if ($number) { '{0} ({1})' -f $number, $type }
-    }) -join ', '
+        $category = ConvertTo-PlainString (Get-SafeProperty $_ 'AssignmentCategory')
+        if ($number) { '{0} ({1}, {2})' -f $number, $type, $category }
+    }) -join ', ' }
 
     Write-Host ''
     Write-Host 'Microsoft Teams user configuration' -ForegroundColor Cyan
@@ -1234,19 +1562,20 @@ function Show-TeamsUserConfiguration {
         LineUri                    = $configuration.LineUri
         OnPremLineUri              = $configuration.OnPremLineUri
         EnterpriseVoiceEnabled     = $configuration.EnterpriseVoiceEnabled
-        TeamsMeetingPolicyDirect   = if ($configuration.MeetingDirect) { $configuration.MeetingDirect } else { 'None (Global fallback)' }
+        TeamsMeetingPolicyDirect   = if ($configuration.MeetingDirect) { $configuration.MeetingDirect } else { 'None returned (see effective source)' }
         TeamsMeetingPolicyEffective = $configuration.MeetingEffective
         TeamsMeetingPolicySource   = $configuration.MeetingSource
-        TenantDialPlanDirect       = if ($configuration.TenantDialPlanDirect) { $configuration.TenantDialPlanDirect } else { 'None (Global fallback)' }
+        TenantDialPlanDirect       = if ($configuration.TenantDialPlanDirect) { $configuration.TenantDialPlanDirect } else { 'None returned (see effective source)' }
         TenantDialPlanEffective    = $configuration.TenantDialPlanEffective
         TenantDialPlanSource       = $configuration.TenantDialPlanSource
-        VoiceRoutingPolicyDirect   = if ($configuration.VoiceRoutingDirect) { $configuration.VoiceRoutingDirect } else { 'None (Global fallback)' }
+        VoiceRoutingPolicyDirect   = if ($configuration.VoiceRoutingDirect) { $configuration.VoiceRoutingDirect } else { 'None returned (see effective source)' }
         VoiceRoutingPolicyEffective = $configuration.VoiceRoutingEffective
         VoiceRoutingPolicySource   = $configuration.VoiceRoutingSource
         SbaPolicyDirect            = if ($configuration.SbaDirect) { $configuration.SbaDirect } else { 'None' }
     } | Format-List | Out-Host
 }
 function Select-TeamsMeetingPolicy {
+    if (-not (Initialize-TeamsPolicyDirectory)) { return }
     $policies = @($script:TeamsPolicyCache.MeetingPolicies |
         ForEach-Object {
             $name = ConvertTo-TeamsPolicyName $_
@@ -1319,42 +1648,309 @@ function Show-TeamsMeetingPolicyPreview {
     } | Format-List | Out-Host
     Write-Host 'The complete meeting policy is assigned; individual recording or chat properties are not mixed between policies.'
 }
-function Test-TeamsDirectPolicyValue {
-    param(
-        [Parameter(Mandatory = $true)]$Target,
-        [Parameter(Mandatory = $true)][string]$PropertyName,
-        [AllowNull()][string]$ExpectedValue
-    )
-
-    $user = Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop
-    $actual = ConvertTo-TeamsPolicyName (Get-SafeProperty $user $PropertyName)
-    if ([string]::IsNullOrWhiteSpace($ExpectedValue)) {
-        return [string]::IsNullOrWhiteSpace($actual)
-    }
-    return ($actual -eq $ExpectedValue)
+function ConvertTo-TeamsDirectPolicyName {
+    param($Policy)
+    $name = (ConvertTo-TeamsPolicyName $Policy).Trim()
+    if ($name -eq 'Global') { return '' }
+    return $name
 }
-function Wait-TeamsDirectPolicyValue {
-    param(
-        [Parameter(Mandatory = $true)]$Target,
-        [Parameter(Mandatory = $true)][string]$PropertyName,
-        [AllowNull()][string]$ExpectedValue,
-        [ValidateRange(1, 12)][int]$MaximumChecks = 6
-    )
-
-    for ($check = 1; $check -le $MaximumChecks; $check++) {
+function New-TeamsComparisonField {
+    param($Value, [string]$Source, [string]$Status = 'Complete', [string]$Reason = '')
+    return [pscustomobject]@{ Value = $Value; Source = $Source; Status = $Status; Reason = $Reason }
+}
+function Test-DistinctTeamsUsers {
+    param($Left, $Right)
+    return ($Left.Identity -ine $Right.Identity -and (-not ($Left.ObjectId -and $Right.ObjectId) -or $Left.ObjectId -ine $Right.ObjectId))
+}
+function Get-TeamsDialNormalization {
+    param($Target, [string]$DialedInput)
+    $source = 'Test-CsEffectiveTenantDialPlan'
+    $command = Get-Command $source -ErrorAction SilentlyContinue
+    if (-not $command -or -not $command.Parameters.ContainsKey('Identity') -or -not $command.Parameters.ContainsKey('DialedNumber')) {
+        return [pscustomobject]@{ Status = 'Unavailable'; Number = ''; Rule = ''; Reason = 'This module does not expose normalization by user.' }
+    }
+    try {
+        $results = @(Invoke-ReadWithRetry -Operation 'Test dialed digits against the effective tenant dial plan' -ScriptBlock {
+            Test-CsEffectiveTenantDialPlan -Identity $Target.Identity -DialedNumber $DialedInput -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        if ($results.Count -ne 1) { throw 'Normalization did not return exactly one result.' }
+        $number = Get-SafeProperty $results[0] 'TranslatedNumber'
+        if (-not $number) { $number = Get-SafeProperty $results[0] 'NormalizedNumber' }
+        if (-not $number) { throw 'The normalization result did not expose a translated number.' }
+        $rule = Get-SafeProperty $results[0] 'MatchingRule'
+        $name = Get-SafeProperty $rule 'Name'
+        return [pscustomobject]@{
+            Status = 'Complete'; Number = ConvertTo-PlainString $number
+            Rule = if ($name) { ConvertTo-PlainString $name } else { ConvertTo-PlainString $rule }
+            Reason = ''
+        }
+    }
+    catch { return [pscustomobject]@{ Status = 'Unavailable'; Number = ''; Rule = ''; Reason = Protect-EvidenceError (Get-ExceptionText $_) } }
+}
+function Get-TeamsCallerIdMetadata {
+    param([string]$Policy, [hashtable]$Cache)
+    if (-not $Cache.ContainsKey($Policy)) {
         try {
-            if (Test-TeamsDirectPolicyValue -Target $Target -PropertyName $PropertyName -ExpectedValue $ExpectedValue) {
-                return $true
+            $command = Get-Command Get-CsCallingLineIdentity -ErrorAction SilentlyContinue
+            if (-not $command -or -not $command.Parameters.ContainsKey('Identity')) { throw 'Get-CsCallingLineIdentity by identity is unavailable.' }
+            $policies = @(Invoke-ReadWithRetry -Operation 'Read selected caller-ID policy definition' -ScriptBlock {
+                Get-CsCallingLineIdentity -Identity $Policy -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+            if ($policies.Count -ne 1 -or (ConvertTo-TeamsPolicyName $policies[0]) -ine $Policy) { throw 'One matching policy definition was not returned.' }
+            $Cache[$Policy] = @{ Value = $policies[0]; Reason = '' }
+        }
+        catch { $Cache[$Policy] = @{ Value = $null; Reason = Protect-EvidenceError (Get-ExceptionText $_) } }
+    }
+    return $Cache[$Policy]
+}
+function Get-TeamsUserComparisonSnapshot {
+    param($Target, [string]$DialedInput, [hashtable]$PolicyDefinitions)
+    $fields = [ordered]@{}
+    try { $config = Get-TeamsUserConfiguration $Target }
+    catch {
+        return [pscustomobject]@{ Target = $Target; ObservedAtUtc = [datetime]::UtcNow; Fields = $fields; Reason = Protect-EvidenceError (Get-ExceptionText $_) }
+    }
+    $phoneRecords = @($config.PhoneAssignments | ForEach-Object { Get-TeamsPhoneAssignmentRecord $_ })
+    $phoneStatus = $config.PhoneStatus
+    $phoneReason = $config.PhoneReason
+    if ($phoneStatus -eq 'Complete' -and @($phoneRecords | Where-Object {
+        -not $_.PhoneNumber -or -not $_.NumberType -or -not $_.Category -or -not (Test-TeamsPhoneAssignedTarget $Target $_.AssignedTarget)
+    }).Count) {
+        $phoneStatus = 'Partial'
+        $phoneReason = 'Some phone assignments did not expose a usable number, type, category or matching target.'
+    }
+    $phoneValues = @($phoneRecords | ForEach-Object { '{0} | {1} | {2}' -f $(if ($_.PhoneNumber) { $_.PhoneNumber } else { $_.RawNumber }), $_.NumberType, $_.Category })
+    $fields.PhoneAssignments = New-TeamsComparisonField $phoneValues 'Get-CsPhoneNumberAssignment (number | type | category)' $phoneStatus $phoneReason
+    foreach ($field in @('OnPremLineUri','EnterpriseVoiceEnabled','TeamsMeetingPolicy','TenantDialPlan','OnlineVoiceRoutingPolicy',
+        'TeamsSurvivableBranchAppliancePolicy','CallingLineIdentity')) {
+        $isPolicy = $field -notin @('OnPremLineUri','EnterpriseVoiceEnabled')
+        $fieldName = if ($isPolicy) { "$field direct" } else { $field }
+        $property = $config.RawUser.PSObject.Properties[$field]
+        if ($property -and ($null -ne $property.Value -or $field -ne 'EnterpriseVoiceEnabled')) {
+            $value = if ($isPolicy) {
+                $name = ConvertTo-TeamsDirectPolicyName $property.Value
+                if ($name) { $name } else { 'None (no direct assignment)' }
+            }
+            elseif ($field -eq 'OnPremLineUri' -and $property.Value) {
+                try { ConvertTo-TeamsPhoneNumberSearchValue ([string]$property.Value) }
+                catch { if (Test-ToolkitNavigationException $_) { throw }; $property.Value }
+            }
+            else { $property.Value }
+            $fields[$fieldName] = New-TeamsComparisonField $value 'Get-CsOnlineUser'
+        }
+        else { $fields[$fieldName] = New-TeamsComparisonField $null 'Get-CsOnlineUser' 'Unavailable' 'Property was not returned.' }
+    }
+    foreach ($type in @('TeamsMeetingPolicy','TenantDialPlan','OnlineVoiceRoutingPolicy','CallingLineIdentity')) {
+        $policy = $config.Policies[$type]
+        $status = if ($policy.Status -eq 'Unavailable') { 'Unavailable' } else { 'Complete' }
+        $value = if ($status -eq 'Complete') { $policy.PolicyName }
+        $fields["$type effective"] = New-TeamsComparisonField $value 'Get-CsUserPolicyAssignment' $status $policy.Reason
+        $fields["$type assignment sources"] = New-TeamsComparisonField $policy.SourceItems 'Get-CsUserPolicyAssignment' $policy.Status $policy.Reason
+    }
+    $callerPolicy = $config.Policies.CallingLineIdentity
+    $metadata = if ($callerPolicy.Status -ne 'Unavailable' -and $callerPolicy.PolicyName) {
+        Get-TeamsCallerIdMetadata $callerPolicy.PolicyName $PolicyDefinitions
+    } else { @{ Value = $null; Reason = 'Effective caller-ID policy was not returned.' } }
+    foreach ($field in @('CallingIDSubstitute','EnableUserOverride','BlockIncomingPstnCallerID')) {
+        $prop = if ($metadata.Value) { $metadata.Value.PSObject.Properties[$field] }
+        $fields["Caller ID $field"] = if ($prop -and $null -ne $prop.Value) {
+            New-TeamsComparisonField $prop.Value 'Get-CsCallingLineIdentity'
+        } else { New-TeamsComparisonField $null 'Get-CsCallingLineIdentity' 'Unavailable' $(if ($metadata.Reason) { $metadata.Reason } else { 'Property not returned.' }) }
+    }
+    if ($DialedInput) {
+        $normalized = Get-TeamsDialNormalization $Target $DialedInput
+        $fields["Normalized dialed input ($DialedInput)"] = New-TeamsComparisonField $normalized.Number 'Test-CsEffectiveTenantDialPlan' $normalized.Status $normalized.Reason
+        $fields['Matching normalization rule'] = if ($normalized.Rule) { New-TeamsComparisonField $normalized.Rule 'Test-CsEffectiveTenantDialPlan' }
+            else { New-TeamsComparisonField $null 'Test-CsEffectiveTenantDialPlan' 'Unavailable' $(if ($normalized.Reason) { $normalized.Reason } else { 'Matching rule not returned.' }) }
+    }
+    return [pscustomobject]@{ Target = $Target; ObservedAtUtc = $config.ObservedAtUtc; Fields = $fields; Reason = '' }
+}
+function ConvertTo-TeamsComparisonKey {
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [array]) {
+        $set = @($Value | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Sort-Object -Unique)
+        return (ConvertTo-Json -InputObject $set -Compress)
+    }
+    return (ConvertTo-Json -InputObject $Value -Compress)
+}
+function Compare-TeamsUserSnapshots {
+    param($Left, $Right)
+    if (-not (Test-DistinctTeamsUsers $Left.Target $Right.Target)) { throw 'Select two distinct Teams users.' }
+    $keys = @($Left.Fields.Keys) + @($Right.Fields.Keys)
+    if (-not $keys.Count) { $keys = @('User configuration') }
+    foreach ($field in @($keys | Select-Object -Unique)) {
+        $a = $Left.Fields[$field]; $b = $Right.Fields[$field]
+        $aValue = Get-SafeProperty $a 'Value'
+        $bValue = Get-SafeProperty $b 'Value'
+        # Read the original properties so a complete empty array is distinct from a null scalar.
+        if ($a) { $aValue = $a.Value }
+        if ($b) { $bValue = $b.Value }
+        $comparison = 'Unknown'
+        $reasons = @()
+        if (-not $a -or $a.Status -ne 'Complete') { $reasons += 'Left: ' + $(if ($a) { $a.Reason } else { $Left.Reason }) }
+        if (-not $b -or $b.Status -ne 'Complete') { $reasons += 'Right: ' + $(if ($b) { $b.Reason } else { $Right.Reason }) }
+        if (-not $reasons.Count) {
+            $comparison = if ((ConvertTo-TeamsComparisonKey $aValue) -ieq (ConvertTo-TeamsComparisonKey $bValue)) { 'Same' } else { 'Different' }
+        }
+        [pscustomobject][ordered]@{
+            Field = $field; LeftValue = if ($aValue -is [array]) { $aValue -join '; ' } else { $aValue }
+            RightValue = if ($bValue -is [array]) { $bValue -join '; ' } else { $bValue }
+            LeftSource = Get-SafeProperty $a 'Source'; RightSource = Get-SafeProperty $b 'Source'
+            Comparison = $comparison; Reason = $reasons -join '; '
+            LeftIdentity = $Left.Target.Identity; LeftId = $Left.Target.ObjectId; RightIdentity = $Right.Target.Identity; RightId = $Right.Target.ObjectId
+            LeftObservedAtUtc = $Left.ObservedAtUtc.ToString('o'); RightObservedAtUtc = $Right.ObservedAtUtc.ToString('o')
+            LeftObservedAtLocal = ([datetimeoffset]$Left.ObservedAtUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+            RightObservedAtLocal = ([datetimeoffset]$Right.ObservedAtUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    }
+}
+function Invoke-TeamsUserComparison {
+    param($Left)
+    if (-not $Left) { Write-Host 'Select the first Teams user.'; $Left = Read-TeamsUser }
+    if (-not $Left) { return }
+    Write-Host 'Select a different Teams user.'
+    $right = Read-TeamsUser
+    if (-not $right) { return }
+    if (-not (Test-DistinctTeamsUsers $Left $right)) { Write-Warning 'The two selections identify the same user.'; return }
+    Write-Host ("Left: {0} <{1}> | Right: {2} <{3}>" -f $Left.DisplayName,$Left.Identity,$right.DisplayName,$right.Identity)
+    $dialed = (Read-Host 'Optional identical dialed digits to normalize for both users (Enter to skip, 0 to cancel)').Trim()
+    if ($dialed -eq '0') { return }
+    if ($dialed -eq '00') { Invoke-ToolkitNavigation -Destination TeamsHome }
+    if ($dialed -and $dialed -notmatch '^\+?[0-9*#]{1,32}(;ext=[0-9]{1,10})?$') { throw 'Enter dialed digits, optionally with a leading + or extension.' }
+    $policyDefinitions = @{}
+    $a = Get-TeamsUserComparisonSnapshot $Left $dialed $policyDefinitions
+    $b = Get-TeamsUserComparisonSnapshot $right $dialed $policyDefinitions
+    $rows = @(Compare-TeamsUserSnapshots $a $b)
+    $different = @($rows | Where-Object Comparison -ne 'Same')
+    Write-Host ("Compared at {0} / {1} (local). Differences or unknowns: {2}." -f $rows[0].LeftObservedAtLocal,$rows[0].RightObservedAtLocal,$different.Count)
+    if ($dialed) { Write-Host 'Normalization only. No call was placed; routing, carrier acceptance and call completion were not tested.' }
+    $columns = @('Field','LeftValue','RightValue','LeftSource','RightSource','Comparison','Reason')
+    $different | Format-Table -Property $columns -Wrap | Out-Host
+    if (Confirm-Action -Prompt 'Show all fields, including matching values?' -Default No) {
+        $rows | Format-Table -Property $columns -Wrap | Out-Host
+    }
+    $target = [pscustomobject]@{ Type = 'ReadOnlyComparison'; Identity = $Left.Identity }
+    try {
+        $unknown = @($rows | Where-Object Comparison -eq 'Unknown').Count
+        Write-AuditRecord -Action 'CompareTeamsUsers' -Target $target -Subject $right -Result $(if ($unknown) { 'Partial' } else { 'Success' }) `
+            -Verified ($unknown -eq 0) -Details ("Scope=TwoUsers;Fields={0};Unknown={1};NormalizationRequested={2}" -f $rows.Count,$unknown,[bool]$dialed)
+    }
+    catch { Write-Warning ('Could not append the comparison audit: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+    if (Confirm-Action -Prompt 'Export this comparison snapshot to CSV?' -Default No) {
+        Export-TeamsBulkRows -Rows $rows -Prefix 'TeamsUserComparison' | Out-Null
+    }
+}
+function Get-TeamsDirectPolicyValue {
+    param($User, [string]$PropertyName)
+    if ($null -eq $User -or -not $User.PSObject.Properties[$PropertyName]) {
+        throw ("Teams did not expose the direct {0} property." -f $PropertyName)
+    }
+    return (ConvertTo-TeamsDirectPolicyName (Get-SafeProperty $User $PropertyName))
+}
+function New-TeamsChangeOutcome {
+    param([string]$Step, $Previous, $Requested, $Observed, $WriteAccepted, [string]$Result, [string]$Reason = '',
+        [string]$CorrelationId = ([guid]::NewGuid().ToString()))
+    return [pscustomobject][ordered]@{
+        Step = $Step; Previous = $Previous; Requested = $Requested; Observed = $Observed; WriteAccepted = $WriteAccepted
+        Result = $Result; Verified = $Result -in @('Success', 'SuccessAfterVerification', 'NoChange')
+        Reason = $Reason; CorrelationId = $CorrelationId; ObservedAtUtc = [datetime]::UtcNow
+    }
+}
+function Get-TeamsChangeAggregate {
+    param([AllowEmptyCollection()][object[]]$Steps)
+    $verified = @($Steps | Where-Object Verified -eq $true).Count
+    $results = @($Steps | ForEach-Object { $_.Result })
+    $status = if (-not $Steps.Count) { 'NotAttempted' }
+        elseif ($verified -eq $Steps.Count) { if (@($results | Where-Object { $_ -ne 'NoChange' }).Count) { 'Success' } else { 'NoChange' } }
+        elseif ('Failed' -in $results) { if ($verified) { 'Partial' } else { 'Failed' } }
+        elseif ('VerificationFailed' -in $results) { 'VerificationFailed' }
+        elseif ('PendingPropagation' -in $results) { 'PendingPropagation' }
+        elseif ('Cancelled' -in $results) { 'Cancelled' }
+        else { 'NotAttempted' }
+    return [pscustomobject]@{ Result = $status; Verified = $Steps.Count -gt 0 -and $verified -eq $Steps.Count }
+}
+function Invoke-TeamsVerifiedStep {
+    param($Target, [string]$Action, [string]$Step, $Previous, $Requested, [scriptblock]$ReadState,
+        [scriptblock]$WriteAction, [int]$MaximumChecks = 6, [string]$CorrelationId = ([guid]::NewGuid().ToString()),
+        [string]$Details = '', [switch]$DeferAudit, $InitialObservation)
+
+    $structured = $PSBoundParameters.ContainsKey('InitialObservation')
+    $initialMatch = if ($structured) {
+        $Previous = $InitialObservation.State
+        if ($InitialObservation.Status -cnotin @('Match', 'Different')) { throw $InitialObservation.Reason }
+        $InitialObservation.Status -ceq 'Match'
+    }
+    else { $null -ne $Previous -and $Previous -ieq $Requested }
+    $readObservation = {
+        $reading = & $ReadState
+        if ($structured) { return $reading }
+        # Policy steps still verify a scalar; a phone observation must prove identity too.
+        return [pscustomobject]@{
+            State = $reading
+            Status = if ($null -ne $reading -and $reading -ieq $Requested) { 'Match' } else { 'Different' }
+            Reason = ''
+        }
+    }
+    $observed = $Previous
+    $accepted = $null
+    $reason = ''
+    $status = 'NoChange'
+    if (-not $initialMatch) {
+        $status = 'PendingPropagation'
+        try { & $WriteAction | Out-Null; $accepted = $true }
+        catch {
+            $reason = Get-ExceptionText $_
+            $rejected = $reason -match '(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?\s*[:=]?\s*|^\s*)(400|401|403|404|409|429)\b|access (?:is )?denied|unauthorized|invalid (?:parameter|argument)|too many requests|rejected'
+            $accepted = if ($rejected) { $false }
+            $status = if ($rejected) { 'Failed' } else { 'VerificationFailed' }
+            try {
+                $observation = & $readObservation
+                $observed = $observation.State
+                if ($observation.Status -ceq 'Match') { $status = 'SuccessAfterVerification'; $accepted = $null }
+                elseif ($observation.Reason) { $reason += '; read after write error: ' + $observation.Reason }
+            }
+            catch { $observed = $null; $reason += '; read after write error failed: ' + (Get-ExceptionText $_) }
+        }
+        if ($accepted -eq $true) {
+            for ($check = 1; $check -le $MaximumChecks; $check++) {
+                try {
+                    $observation = & $readObservation
+                    $observed = $observation.State
+                    if ($observation.Status -ceq 'Match') {
+                        $status = 'Success'; $reason = ''; break
+                    }
+                    if ($observation.Status -cnotin @('Different', 'Conflict')) {
+                        $status = 'VerificationFailed'
+                        $reason = if ($observation.Reason) { 'Write accepted; read-back: ' + $observation.Reason }
+                            else { 'Write accepted; read-back did not establish the requested state.' }
+                        break
+                    }
+                    $status = 'PendingPropagation'
+                    $reason = 'Write accepted; the requested state was not visible before the verification timeout.'
+                    if ($observation.Reason) { $reason += ' ' + $observation.Reason }
+                }
+                catch {
+                    $observed = $null
+                    $status = 'VerificationFailed'
+                    $reason = 'Write accepted; read-back failed: ' + (Get-ExceptionText $_)
+                    if (-not (Test-TransientError $_)) { break }
+                }
+                if ($check -lt $MaximumChecks) { Start-Sleep -Seconds 5 }
             }
         }
-        catch {
-            if (-not (Test-TransientError $_)) { throw }
-        }
-        if ($check -lt $MaximumChecks) {
-            Start-Sleep -Seconds 5
-        }
     }
-    return $false
+    $outcome = New-TeamsChangeOutcome $Step $Previous $Requested $observed $accepted $status $reason $CorrelationId
+    if (-not $DeferAudit) {
+        try {
+            Write-AuditRecord -Action $Action -Target $Target -Permission $Step -PreviousState $Previous -RequestedState $Requested `
+                -Result $status -Verified $outcome.Verified -CorrelationId $CorrelationId -Details $Details -ErrorMessage (Protect-EvidenceError $reason)
+        }
+        catch { Write-Warning ('Could not append the audit record: ' + (Get-ExceptionText $_)) }
+    }
+    if ($outcome.Verified) { Write-Host ("{0}: {1} (direct state verified)." -f $Step, $status) -ForegroundColor Green }
+    else { Write-Warning ("{0}: {1}: {2}" -f $Step, $status, $reason) }
+    return $outcome
 }
 function Set-TeamsMeetingPolicySafe {
     param(
@@ -1376,12 +1972,12 @@ function Set-TeamsMeetingPolicySafe {
     $user = Invoke-ReadWithRetry -Operation ("Read current Teams meeting policy for {0}" -f $Target.Identity) -ScriptBlock {
         Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop
     }
-    $meetingDirect = ConvertTo-TeamsPolicyName (Get-SafeProperty $user 'TeamsMeetingPolicy')
+    $meetingDirect = Get-TeamsDirectPolicyValue $user 'TeamsMeetingPolicy'
     $meetingAssignment = Get-TeamsPolicyAssignmentSummary -Identity $Target.Identity -PolicyType 'TeamsMeetingPolicy'
-    $previousState = if ($meetingDirect) { $meetingDirect } else { 'Global / no direct assignment' }
-    $requestedState = if ($Policy.Name -eq 'Global') { 'Global / no direct assignment' } else { $Policy.Name }
+    $previousState = if ($meetingDirect) { $meetingDirect } else { 'None (no direct assignment)' }
+    $requestedState = if ($Policy.Name -eq 'Global') { 'None (clear direct; group inheritance may still apply)' } else { $Policy.Name }
 
-    if ($previousState -eq $requestedState) {
+    if ($meetingDirect -eq (ConvertTo-TeamsDirectPolicyName $Policy.GrantName)) {
         Write-Host 'No change is required. The requested direct meeting-policy state is already present.' -ForegroundColor Yellow
         return
     }
@@ -1409,23 +2005,10 @@ function Set-TeamsMeetingPolicySafe {
         return
     }
 
-    $correlationId = [guid]::NewGuid().ToString()
-    try {
-        Grant-CsTeamsMeetingPolicy -Identity $Target.Identity -PolicyName $Policy.GrantName -ErrorAction Stop
-        $verified = Wait-TeamsDirectPolicyValue -Target $Target -PropertyName 'TeamsMeetingPolicy' -ExpectedValue $Policy.GrantName
-        if ($verified) {
-            Write-Host 'Teams meeting-policy assignment completed and verified.' -ForegroundColor Green
-        }
-        else {
-            Write-Warning 'The write succeeded, but Teams has not yet returned the requested direct policy. The assignment may still be propagating.'
-        }
-        Write-AuditRecord -Action 'SetTeamsMeetingPolicy' -Target $Target -Permission 'TeamsMeetingPolicy' -PreviousState $previousState -RequestedState $requestedState -Result $(if ($verified) { 'Success' } else { 'PendingPropagation' }) -Verified $verified -CorrelationId $correlationId
-    }
-    catch {
-        $message = Get-ExceptionText $_
-        Write-AuditRecord -Action 'SetTeamsMeetingPolicy' -Target $Target -Permission 'TeamsMeetingPolicy' -PreviousState $previousState -RequestedState $requestedState -Result 'Failed' -Verified $false -CorrelationId $correlationId -ErrorMessage $message
-        throw
-    }
+    Invoke-TeamsVerifiedStep -Target $Target -Action 'SetTeamsMeetingPolicy' -Step 'TeamsMeetingPolicy' `
+        -Previous $meetingDirect -Requested (ConvertTo-TeamsDirectPolicyName $Policy.GrantName) `
+        -ReadState { Get-TeamsDirectPolicyValue (Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop) 'TeamsMeetingPolicy' } `
+        -WriteAction { Grant-CsTeamsMeetingPolicy -Identity $Target.Identity -PolicyName $Policy.GrantName -ErrorAction Stop } | Out-Null
 }
 function Import-TeamsVoicePolicyMap {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -1576,55 +2159,22 @@ function Test-LiveTeamsVoicePolicyBundle {
 
     return $true
 }
-function Invoke-TeamsPolicyGrantStep {
-    param(
-        [Parameter(Mandatory = $true)]$Target,
-        [Parameter(Mandatory = $true)][string]$Action,
-        [Parameter(Mandatory = $true)][string]$PropertyName,
-        [Parameter(Mandatory = $true)][string]$PolicyName,
-        [Parameter(Mandatory = $true)][scriptblock]$WriteAction,
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$PreviousState,
-        [Parameter(Mandatory = $true)][string]$CorrelationId
-    )
-
-    $previousStateForDisplay = if ([string]::IsNullOrWhiteSpace($PreviousState)) {
-        'None (Global fallback)'
-    }
-    else {
-        $PreviousState
-    }
-
-    if ($PreviousState -eq $PolicyName) {
-        Write-Host ("{0} already has the requested value: {1}" -f $Action, $PolicyName) -ForegroundColor Yellow
-        Write-AuditRecord -Action $Action -Target $Target -Permission $PropertyName -PreviousState $previousStateForDisplay -RequestedState $PolicyName -Result 'NoChange' -Verified $true -CorrelationId $CorrelationId
-        return [pscustomobject]@{ Succeeded = $true; Verified = $true }
-    }
-
-    try {
-        & $WriteAction | Out-Null
-        $verified = Wait-TeamsDirectPolicyValue -Target $Target -PropertyName $PropertyName -ExpectedValue $PolicyName
-        if ($verified) {
-            Write-Host ("{0} completed and verified: {1}" -f $Action, $PolicyName) -ForegroundColor Green
-        }
-        else {
-            Write-Warning ("{0} was accepted, but Teams has not yet returned {1}. It may still be propagating." -f $Action, $PolicyName)
-        }
-        Write-AuditRecord -Action $Action -Target $Target -Permission $PropertyName -PreviousState $previousStateForDisplay -RequestedState $PolicyName -Result $(if ($verified) { 'Success' } else { 'PendingPropagation' }) -Verified $verified -CorrelationId $CorrelationId
-        return [pscustomobject]@{ Succeeded = $true; Verified = $verified }
-    }
-    catch {
-        $message = Get-ExceptionText $_
-        Write-AuditRecord -Action $Action -Target $Target -Permission $PropertyName -PreviousState $previousStateForDisplay -RequestedState $PolicyName -Result 'Failed' -Verified $false -CorrelationId $CorrelationId -ErrorMessage $message
-        Write-Host ("{0} failed: {1}" -f $Action, $message) -ForegroundColor Red
-        return [pscustomobject]@{ Succeeded = $false; Verified = $false }
-    }
+function Get-TeamsVoicePolicySteps {
+    param($Bundle)
+    return @(
+        @{ Action = 'SetTeamsTenantDialPlan'; Property = 'TenantDialPlan'; Name = $Bundle.TenantDialPlan; Command = 'Grant-CsTenantDialPlan' }
+        @{ Action = 'SetTeamsVoiceRoutingPolicy'; Property = 'OnlineVoiceRoutingPolicy'; Name = $Bundle.VoiceRoutingPolicy; Command = 'Grant-CsOnlineVoiceRoutingPolicy' }
+        @{ Action = 'SetTeamsSbaPolicy'; Property = 'TeamsSurvivableBranchAppliancePolicy'; Name = $Bundle.SbaPolicy; Command = 'Grant-CsTeamsSurvivableBranchAppliancePolicy' }
+    ) | Where-Object { $_.Name }
 }
 function Set-TeamsVoicePolicyBundleSafe {
     param(
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)]$Bundle,
         [switch]$SkipConfirmation,
-        [switch]$SkipLiveValidation
+        [switch]$SkipLiveValidation,
+        [string]$Details = '',
+        [switch]$DeferAudit
     )
 
     if (-not $SkipLiveValidation -and -not (Test-LiveTeamsVoicePolicyBundle -Bundle $Bundle)) {
@@ -1659,29 +2209,94 @@ function Set-TeamsVoicePolicyBundleSafe {
         return 'Cancelled'
     }
 
-    $correlationId = [guid]::NewGuid().ToString()
-    $steps = @(
-        @{ Action = 'SetTeamsTenantDialPlan'; Property = 'TenantDialPlan'; Name = $Bundle.TenantDialPlan; Previous = $dialPlanPrevious; Command = 'Grant-CsTenantDialPlan' }
-        @{ Action = 'SetTeamsVoiceRoutingPolicy'; Property = 'OnlineVoiceRoutingPolicy'; Name = $Bundle.VoiceRoutingPolicy; Previous = $voiceRoutingPrevious; Command = 'Grant-CsOnlineVoiceRoutingPolicy' }
-        @{ Action = 'SetTeamsSbaPolicy'; Property = 'TeamsSurvivableBranchAppliancePolicy'; Name = $Bundle.SbaPolicy; Previous = $sbaPrevious; Command = 'Grant-CsTeamsSurvivableBranchAppliancePolicy' }
-    )
-    $bundleVerified = $true
-    foreach ($step in $steps) {
-        if (-not $step.Name) { continue }
-        $result = Invoke-TeamsPolicyGrantStep -Target $Target -Action $step.Action -PropertyName $step.Property `
-            -PolicyName $step.Name -PreviousState $step.Previous -CorrelationId $correlationId -WriteAction {
-                & $step.Command -Identity $Target.Identity -PolicyName $step.Name -ErrorAction Stop
-            }
-        if (-not $result.Succeeded) {
-            Write-Warning 'Any earlier assignments were retained. Remaining assignments were not attempted.'
-            return 'Failed'
+    $stopped = $false
+    foreach ($policyStep in @(Get-TeamsVoicePolicySteps $Bundle)) {
+        $requested = ConvertTo-TeamsDirectPolicyName $policyStep.Name
+        if ($stopped) {
+            New-TeamsChangeOutcome $policyStep.Property $null $requested $null $null 'NotAttempted' 'Earlier voice step stopped the bundle.'
+            continue
         }
-        $bundleVerified = $bundleVerified -and $result.Verified
+        try {
+            $previous = Get-TeamsDirectPolicyValue $user $policyStep.Property
+            $outcome = Invoke-TeamsVerifiedStep -Target $Target -Action $policyStep.Action -Step $policyStep.Property `
+                -Requested $requested -Previous $previous -Details "$Details;Step=$($policyStep.Property)" -DeferAudit:$DeferAudit `
+                -ReadState { Get-TeamsDirectPolicyValue (Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop) $policyStep.Property } `
+                -WriteAction { & $policyStep.Command -Identity $Target.Identity -PolicyName $policyStep.Name -ErrorAction Stop }
+        }
+        catch {
+            $outcome = New-TeamsChangeOutcome $policyStep.Property $null $requested $null $false 'Failed' (Get-ExceptionText $_)
+        }
+        $outcome
+        if ($outcome.Result -in @('Failed', 'VerificationFailed')) {
+            $stopped = $true
+            Write-Warning 'Any earlier assignments were retained. Remaining assignments were not attempted.'
+        }
     }
-
-    $status = if ($bundleVerified) { 'Success' } else { 'PendingPropagation' }
-    Write-AuditRecord -Action 'SetTeamsVoicePolicyBundle' -Target $Target -Permission 'LocationVoicePolicyBundle' -PreviousState ("{0}|{1}|{2}" -f $dialPlanPrevious, $voiceRoutingPrevious, $sbaPrevious) -RequestedState ("{0}|{1}|{2}" -f $Bundle.TenantDialPlan, $Bundle.VoiceRoutingPolicy, $Bundle.SbaPolicy) -Result $status -Verified $bundleVerified -CorrelationId $correlationId -Details ("Site={0};VoiceRouteType={1}" -f $Bundle.Site, $Bundle.VoiceRouteType)
-    return $status
+}
+function Get-TeamsPhoneAssignmentRecord {
+    param($Assignment)
+    $number = ConvertTo-PlainString (Get-SafeProperty $Assignment 'TelephoneNumber')
+    $normalized = ''
+    if ($number) {
+        try { $normalized = (ConvertTo-TeamsPhoneNumberSearchValue $number).ToLowerInvariant() }
+        catch { if (Test-ToolkitNavigationException $_) { throw } }
+    }
+    return [pscustomobject]@{
+        PhoneNumber = $normalized; RawNumber = $number
+        NumberType = ConvertTo-PlainString (Get-SafeProperty $Assignment 'NumberType')
+        Category = ConvertTo-PlainString (Get-SafeProperty $Assignment 'AssignmentCategory')
+        AssignedTarget = ConvertTo-PlainString (Get-SafeProperty $Assignment 'AssignedPstnTargetId')
+    }
+}
+function Test-TeamsPhoneAssignedTarget {
+    param($Target, [string]$AssignedTarget)
+    if ((Test-ToolkitGuid $AssignedTarget) -and (Test-ToolkitGuid $Target.ObjectId)) {
+        return ($AssignedTarget -ieq $Target.ObjectId)
+    }
+    return ($AssignedTarget -and ($AssignedTarget -ieq $Target.Identity -or $AssignedTarget -ieq $Target.ObjectId))
+}
+function Get-TeamsPrimaryPhoneState {
+    param($Target, [string]$PhoneNumber, [string]$PhoneNumberType, [AllowEmptyCollection()][object[]]$Assignments)
+    $records = @($Assignments | Where-Object { $null -ne $_ } | ForEach-Object { Get-TeamsPhoneAssignmentRecord $_ })
+    # These results are scoped to the selected user. Another object's record
+    # is not this user's state, even when every line field matches.
+    if (@($records | Where-Object { $_.AssignedTarget -and -not (Test-TeamsPhoneAssignedTarget $Target $_.AssignedTarget) }).Count) {
+        return [pscustomobject]@{
+            Status = 'IdentityMismatch'; Reason = 'Teams returned a phone assignment for a different target than the selected user.'
+            State = $null; Records = $records
+        }
+    }
+    $primary = @($records | Where-Object { $_.Category -ieq 'Primary' -and (Test-TeamsPhoneAssignedTarget $Target $_.AssignedTarget) })
+    $line = if ($primary.Count -eq 1) { $primary[0] }
+    $matching = @($records | Where-Object PhoneNumber -eq $PhoneNumber)
+    $status = 'Different'
+    $reason = ''
+    if ($matching.Count -gt 0) {
+        foreach ($record in $matching) {
+            if (-not $record.AssignedTarget -or -not $record.Category -or -not $record.NumberType) {
+                $status = 'Unknown'; $reason = 'Teams did not expose the assignment target, category or type for this number.'
+                break
+            }
+            if ($record.Category -ine 'Primary' -or $record.NumberType -ine $PhoneNumberType) {
+                $status = 'Conflict'; $reason = "The requested number already has an incompatible assignment ($($record.Category), $($record.NumberType)). Review it separately; no secondary line will be changed."
+                $line = $record
+                break
+            }
+            $status = 'Match'
+        }
+        if ($status -eq 'Match' -and ($primary.Count -ne 1 -or $matching.Count -ne 1)) {
+            $status = 'Unknown'; $reason = 'The exact number or current primary assignment was returned more than once.'
+        }
+    }
+    elseif ($primary.Count -gt 1 -or @($records | Where-Object { -not $_.PhoneNumber -or -not $_.Category -or -not $_.AssignedTarget }).Count -or
+        ($line -and -not $line.NumberType)) {
+        $status = 'Unknown'; $reason = 'Current primary number or assignment category is unavailable.'
+    }
+    $current = if ($status -eq 'Match') { "$PhoneNumber|$PhoneNumberType|Primary" }
+        elseif ($status -eq 'Unknown') { $null }
+        elseif ($line) { '{0}|{1}|{2}' -f $line.PhoneNumber, $line.NumberType, $line.Category }
+        else { '' }
+    return [pscustomobject]@{ Status = $status; Reason = $reason; State = $current; Records = $records }
 }
 function Read-TeamsPhoneNumber {
     while ($true) {
@@ -1719,102 +2334,89 @@ function Select-TeamsPhoneNumberType {
 function Test-TeamsPhoneNumberAvailableForTarget {
     param(
         [Parameter(Mandatory = $true)]$Target,
-        [Parameter(Mandatory = $true)][string]$PhoneNumber
+        [Parameter(Mandatory = $true)][string]$PhoneNumber,
+        [string]$PhoneNumberType,
+        [switch]$RejectAlreadyAssigned
     )
 
     $existingAssignments = @(Invoke-ReadWithRetry -Operation ("Phone-number availability check for {0}" -f $PhoneNumber) -ScriptBlock {
         Get-CsPhoneNumberAssignment -TelephoneNumber $PhoneNumber -ErrorAction Stop
     })
     foreach ($assignment in $existingAssignments) {
-        $assignedTarget = ConvertTo-PlainString (Get-SafeProperty $assignment 'AssignedPstnTargetId')
+        if ($null -eq $assignment) { continue }
+        $record = Get-TeamsPhoneAssignmentRecord $assignment
+        $assignedTarget = $record.AssignedTarget
         if (-not $assignedTarget) { continue }
-        if ($assignedTarget -ne $Target.Identity -and $assignedTarget -ne $Target.ObjectId) {
+        if ($record.PhoneNumber -and $record.PhoneNumber -ine $PhoneNumber) { continue }
+        if (-not (Test-TeamsPhoneAssignedTarget $Target $assignedTarget)) {
             throw ("Phone number {0} is already assigned to {1}." -f $PhoneNumber, $assignedTarget)
         }
+        if ($PhoneNumberType -and ($record.Category -ine 'Primary' -or $record.NumberType -ine $PhoneNumberType)) {
+            throw ("The number is already assigned with category '{0}' and type '{1}'. Review the assignment before continuing." -f $record.Category, $record.NumberType)
+        }
+        if ($RejectAlreadyAssigned) { throw 'The exact number and target reads disagree about a current assignment. Recheck the user before submitting another write.' }
     }
     return $true
+}
+function Assert-TeamsPhoneCloudManaged {
+    param($User)
+    $onPremLineUri = ConvertTo-PlainString (Get-SafeProperty $User 'OnPremLineUri')
+    if ($onPremLineUri) {
+        throw ("The user has an on-premises-synchronised phone value ({0}). Change it at its source; no Teams phone write was attempted." -f $onPremLineUri)
+    }
 }
 function Set-TeamsPhoneNumberSafe {
     param(
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)][string]$PhoneNumber,
         [Parameter(Mandatory = $true)][ValidateSet('DirectRouting', 'CallingPlan', 'OperatorConnect')][string]$PhoneNumberType,
-        [switch]$SkipConfirmation
+        [switch]$SkipConfirmation,
+        [string]$Details = '',
+        [switch]$DeferAudit
     )
 
-    $user = Invoke-ReadWithRetry -Operation ("Read current Teams phone configuration for {0}" -f $Target.Identity) -ScriptBlock {
-        Get-CsOnlineUser -Identity $Target.Identity -ErrorAction Stop
-    }
-    $onPremLineUri = ConvertTo-PlainString (Get-SafeProperty $user 'OnPremLineUri')
-    if ($onPremLineUri) {
-        throw ("The user has an on-premises-synchronised phone value ({0}). Microsoft does not permit Set-CsPhoneNumberAssignment to replace a phone number controlled by on-premises Active Directory." -f $onPremLineUri)
-    }
+    $user = Get-LiveTeamsSelectedUser $Target
+    Assert-TeamsPhoneCloudManaged $user
 
-    Test-TeamsPhoneNumberAvailableForTarget -Target $Target -PhoneNumber $PhoneNumber | Out-Null
+    $PhoneNumber = (ConvertTo-TeamsPhoneNumberSearchValue $PhoneNumber).ToLowerInvariant()
     $phoneAssignments = @(Invoke-ReadWithRetry -Operation ("Read current Teams phone-number assignments for {0}" -f $Target.Identity) -ScriptBlock {
         Get-CsPhoneNumberAssignment -AssignedPstnTargetId $Target.Identity -ErrorAction Stop
     })
-    $currentPhones = @($phoneAssignments | ForEach-Object {
-        ConvertTo-PlainString (Get-SafeProperty $_ 'TelephoneNumber')
-    } | Where-Object { $_ })
-    if ($currentPhones -contains $PhoneNumber) {
-        $matchingType = @($phoneAssignments | Where-Object {
-            (ConvertTo-PlainString (Get-SafeProperty $_ 'TelephoneNumber')) -eq $PhoneNumber -and
-            (ConvertTo-PlainString (Get-SafeProperty $_ 'NumberType')) -eq $PhoneNumberType
-        })
-        if ($matchingType.Count -eq 0) {
-            throw 'The number is already assigned to this user, but its number type does not match. Review the current assignment before changing it.'
-        }
-        Write-Host ("The requested phone number is already assigned to {0}." -f $Target.Identity) -ForegroundColor Yellow
-        return 'NoChange'
-    }
+    $current = Get-TeamsPrimaryPhoneState $Target $PhoneNumber $PhoneNumberType $phoneAssignments
+    $requested = "$PhoneNumber|$PhoneNumberType|Primary"
+    if ($current.Status -cnotin @('Match', 'Different')) { throw $current.Reason }
 
     Write-Host ''
     Write-Host 'Teams primary phone-number change' -ForegroundColor Cyan
     [pscustomobject][ordered]@{
         User                  = $Target.Identity
-        CurrentPhoneNumbers   = $currentPhones -join ', '
+        CurrentPhoneNumbers   = @($current.Records | ForEach-Object { '{0} ({1}, {2})' -f $_.RawNumber, $_.NumberType, $_.Category }) -join ', '
         RequestedPhoneNumber  = $PhoneNumber
         PhoneNumberType       = $PhoneNumberType
+        AssignmentCategory    = 'Primary'
     } | Format-List | Out-Host
 
-    if (-not $SkipConfirmation -and -not (Confirm-Action -Prompt 'Assign this Teams primary phone number?' -Default Yes)) {
+    if ($current.Status -ne 'Match' -and -not $SkipConfirmation -and -not (Confirm-Action -Prompt 'Assign this Teams primary phone number?' -Default Yes)) {
         Write-Host 'Cancelled.' -ForegroundColor Yellow
-        return 'Cancelled'
+        return (New-TeamsChangeOutcome 'PrimaryPhoneNumber' $current.State $requested $current.State $null 'Cancelled' 'Operator declined.')
     }
 
-    $correlationId = [guid]::NewGuid().ToString()
-    try {
-        Set-CsPhoneNumberAssignment -Identity $Target.Identity -PhoneNumber $PhoneNumber -PhoneNumberType $PhoneNumberType -ErrorAction Stop | Out-Null
-
-        $verified = $false
-        for ($check = 1; $check -le 6; $check++) {
+    $writeIdentity = if (Test-ToolkitGuid $Target.ObjectId) { $Target.ObjectId } else { $Target.Identity }
+    if ($current.Status -ceq 'Different') {
+        # The interactive confirmation can outlive the selected identity or its source of authority.
+        if (-not $SkipConfirmation) { Assert-TeamsPhoneCloudManaged (Get-LiveTeamsSelectedUser $Target) }
+        # Do not put this pre-write check inside the write executor: a failure here is a definite preflight failure.
+        Test-TeamsPhoneNumberAvailableForTarget -Target $Target -PhoneNumber $PhoneNumber -PhoneNumberType $PhoneNumberType -RejectAlreadyAssigned | Out-Null
+    }
+    return (Invoke-TeamsVerifiedStep -Target $Target -Action 'SetTeamsPhoneNumber' -Step 'PrimaryPhoneNumber' `
+        -InitialObservation $current -Requested $requested -Details $Details -DeferAudit:$DeferAudit `
+        -ReadState {
             $assignments = @(Get-CsPhoneNumberAssignment -AssignedPstnTargetId $Target.Identity -ErrorAction Stop)
-            if (@($assignments | Where-Object {
-                (ConvertTo-PlainString (Get-SafeProperty $_ 'TelephoneNumber')) -eq $PhoneNumber -and
-                (ConvertTo-PlainString (Get-SafeProperty $_ 'NumberType')) -eq $PhoneNumberType
-            }).Count -gt 0) {
-                $verified = $true
-                break
-            }
-            if ($check -lt 6) { Start-Sleep -Seconds 5 }
-        }
-
-        if ($verified) {
-            Write-Host 'Teams phone-number assignment completed and verified.' -ForegroundColor Green
-        }
-        else {
-            Write-Warning 'The write succeeded, but the phone assignment has not yet appeared in Teams. It may still be propagating.'
-        }
-        $status = if ($verified) { 'Success' } else { 'PendingPropagation' }
-        Write-AuditRecord -Action 'SetTeamsPhoneNumber' -Target $Target -Permission 'PrimaryPhoneNumber' -PreviousState ($currentPhones -join ', ') -RequestedState ("{0}|{1}" -f $PhoneNumber, $PhoneNumberType) -Result $status -Verified $verified -CorrelationId $correlationId
-        return $status
-    }
-    catch {
-        $message = Get-ExceptionText $_
-        Write-AuditRecord -Action 'SetTeamsPhoneNumber' -Target $Target -Permission 'PrimaryPhoneNumber' -PreviousState ($currentPhones -join ', ') -RequestedState ("{0}|{1}" -f $PhoneNumber, $PhoneNumberType) -Result 'Failed' -Verified $false -CorrelationId $correlationId -ErrorMessage $message
-        throw
-    }
+            Get-TeamsPrimaryPhoneState $Target $PhoneNumber $PhoneNumberType $assignments
+        } -WriteAction {
+            # AssignmentCategory is for non-primary lines. Use the documented Primary default.
+            Set-CsPhoneNumberAssignment -Identity $writeIdentity -PhoneNumber $PhoneNumber -PhoneNumberType $PhoneNumberType -ErrorAction Stop
+        })
 }
 function Invoke-TeamsPhoneOnlyWizard {
     param([Parameter(Mandatory = $true)]$Target)
@@ -2004,7 +2606,10 @@ function Invoke-TeamsVoiceBundleWizard {
         if (-not $phoneNumberType) { return }
     }
 
-    Reload-TeamsPolicyDirectory | Out-Null
+    if ($QuickLookup) {
+        if (-not (Initialize-TeamsPolicyDirectory)) { return }
+    }
+    else { Reload-TeamsPolicyDirectory | Out-Null }
     $dialPlan = Select-TeamsVoicePolicy -Label 'Tenant dial plan' -Policies $script:TeamsPolicyCache.TenantDialPlans
     if ($null -eq $dialPlan) { return }
     $voiceRouting = Select-TeamsVoicePolicy -Label 'Online voice routing policy' -Policies $script:TeamsPolicyCache.VoiceRoutingPolicies
@@ -2028,10 +2633,15 @@ function Invoke-TeamsVoiceBundleWizard {
     }
     if ($IncludePhone) {
         $configuration = Get-TeamsUserConfiguration -Target $Target
+        if ($configuration.PhoneStatus -ne 'Complete') { throw ('Current phone assignments are unavailable: ' + $configuration.PhoneReason) }
         if ($configuration.OnPremLineUri) {
             throw ("The user has an on-premises-synchronised phone value ({0}); no changes were made." -f $configuration.OnPremLineUri)
         }
-        Test-TeamsPhoneNumberAvailableForTarget -Target $Target -PhoneNumber $phoneNumber | Out-Null
+        $phoneNumber = $phoneNumber.ToLowerInvariant()
+        $phoneState = Get-TeamsPrimaryPhoneState $Target $phoneNumber $phoneNumberType $configuration.PhoneAssignments
+        if ($phoneState.Status -cnotin @('Match', 'Different')) { throw $phoneState.Reason }
+        Test-TeamsPhoneNumberAvailableForTarget -Target $Target -PhoneNumber $phoneNumber -PhoneNumberType $phoneNumberType `
+            -RejectAlreadyAssigned:($phoneState.Status -ceq 'Different') | Out-Null
     }
 
     Write-Host ''
@@ -2040,6 +2650,7 @@ function Invoke-TeamsVoiceBundleWizard {
         User               = $Target.Identity
         PhoneNumber        = if ($IncludePhone) { $phoneNumber } else { 'No phone-number change' }
         PhoneNumberType    = if ($IncludePhone) { $phoneNumberType } else { '' }
+        CurrentPhoneCategories = if ($IncludePhone) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' }
         TenantDialPlan     = if ($dialPlan) { $dialPlan } else { 'No change' }
         VoiceRoutingPolicy = if ($voiceRouting) { $voiceRouting } else { 'No change' }
         SbaPolicy          = if ($sba) { $sba } else { 'No change' }
@@ -2051,8 +2662,8 @@ function Invoke-TeamsVoiceBundleWizard {
     }
 
     if ($IncludePhone) {
-        $phoneStatus = Set-TeamsPhoneNumberSafe -Target $Target -PhoneNumber $phoneNumber -PhoneNumberType $phoneNumberType -SkipConfirmation
-        if ($phoneStatus -notin @('Success', 'NoChange', 'PendingPropagation')) {
+        $phoneOutcome = Set-TeamsPhoneNumberSafe -Target $Target -PhoneNumber $phoneNumber -PhoneNumberType $phoneNumberType -SkipConfirmation
+        if ($phoneOutcome.Result -notin @('Success', 'SuccessAfterVerification', 'NoChange', 'PendingPropagation')) {
             Write-Warning 'The voice-policy assignments were not attempted.'
             return
         }
@@ -2107,6 +2718,7 @@ function Read-BulkCsvPath {
 
     while ($true) {
         $path = (Read-Host ("CSV path for {0} (0 to cancel)" -f $Purpose)).Trim().Trim('"')
+        if ($path -eq '00') { Invoke-ToolkitNavigation -Destination TeamsHome }
         if ($path -eq '0') { return '' }
         if (-not $path) {
             Write-Warning 'Enter a CSV path or 0 to cancel.'
@@ -2125,9 +2737,11 @@ function Read-TeamsCsvPath {
     return Read-BulkCsvPath -Purpose $Purpose
 }
 function Get-TeamsMeetingPolicyByInputName {
-    param([Parameter(Mandatory = $true)][string]$InputName)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$InputName)
 
     $trimmed = $InputName.Trim()
+    if (-not $trimmed) { return $null }
+    $trimmed = ConvertTo-TeamsPolicyName $trimmed
     if ($trimmed -match '^(?i:Global|Global / Org-wide default)$') {
         return [pscustomobject]@{
             Name           = 'Global'
@@ -2153,9 +2767,8 @@ function Export-TeamsBulkRows {
         [Parameter(Mandatory = $true)][string]$Prefix
     )
 
-    Initialize-OutputDirectories
-    $path = Join-Path $script:ExportDirectory ('{0}-{1}.csv' -f $Prefix, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    @($Rows) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $path = Get-ToolkitExportPath $Prefix
+    $Rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
     Write-Host ("CSV created: {0}" -f $path) -ForegroundColor Green
     return $path
 }
@@ -2180,13 +2793,17 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
     Write-Host ("Validating {0} bulk meeting-policy row(s) before any writes..." -f $rows.Count) -ForegroundColor Cyan
     $preflight = New-Object System.Collections.Generic.List[object]
     $seenUsers = @{}
+    $rowNumber = 1
     foreach ($row in $rows) {
+        $rowNumber++
         $upn = (ConvertTo-PlainString (Get-SafeProperty $row 'UserPrincipalName')).Trim()
         $policyInput = (ConvertTo-PlainString (Get-SafeProperty $row 'TeamsMeetingPolicy')).Trim()
         $status = 'Ready'
         $message = ''
         $target = $null
         $policy = $null
+        $current = $null
+        $effective = $null
 
         if (-not $upn -or $upn -notmatch '^[^@\s]+@[^@\s]+$') {
             $status = 'Failed'
@@ -2214,8 +2831,10 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
 
         if ($status -eq 'Ready') {
             try {
-                $onlineUser = Get-CsOnlineUser -Identity $upn -ErrorAction Stop
+                $onlineUser = Invoke-ReadWithRetry -Operation 'Read direct meeting policy' -ScriptBlock { Get-CsOnlineUser -Identity $upn -ErrorAction Stop }
                 $target = New-TeamsTargetFromOnlineUser -User $onlineUser -RequestedIdentity $upn
+                $current = Get-TeamsDirectPolicyValue $onlineUser 'TeamsMeetingPolicy'
+                $effective = Get-TeamsPolicyAssignmentSummary -Identity $target.Identity -PolicyType 'TeamsMeetingPolicy'
             }
             catch {
                 $status = 'Failed'
@@ -2223,11 +2842,19 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
             }
         }
 
-        $current = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsMeetingPolicy') } else { '' }
         $preflight.Add([pscustomobject]@{
+            RowNumber         = $rowNumber
             UserPrincipalName = $upn
             RequestedPolicy   = $policyInput
-            CurrentDirect     = if ($current) { $current } else { 'Global / none' }
+            CurrentDirect     = if ($null -eq $current) { 'Unavailable' } elseif ($current) { $current } else { 'None (no direct assignment)' }
+            CurrentEffective  = Get-SafeProperty $effective 'PolicyName'
+            CurrentSource     = Get-SafeProperty $effective 'Source'
+            PlannedChange     = if ($status -eq 'Ready') {
+                if ($current -eq (ConvertTo-TeamsDirectPolicyName $policy.GrantName)) { 'NoChange' }
+                elseif (-not $policy.GrantName) { 'Clear direct (group inheritance may still apply)' }
+                else { 'Assign direct' }
+            }
+            Previous          = $current
             Status            = $status
             Message           = $message
             Target            = $target
@@ -2235,12 +2862,13 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
         })
     }
 
-    $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object UserPrincipalName, RequestedPolicy, CurrentDirect, Status, Message) -Prefix 'TeamsMeetingPolicy-BulkPreflight'
+    $preflightColumns = @('UserPrincipalName','RequestedPolicy','CurrentDirect','Status','Message','RowNumber','CurrentEffective','CurrentSource','PlannedChange')
+    $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object -Property $preflightColumns) -Prefix 'TeamsMeetingPolicy-BulkPreflight'
     if ($BulkPreviewOnly) {
         Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
         return
     }
-    $preflight | Select-Object UserPrincipalName, RequestedPolicy, CurrentDirect, Status, Message | Format-Table -AutoSize | Out-Host
+    $preflight | Select-Object -Property $preflightColumns | Format-Table -AutoSize | Out-Host
     $failedRows = @($preflight | Where-Object { $_.Status -ne 'Ready' })
     if ($failedRows.Count -gt 0) {
         Write-Host ("No changes were made because {0} row(s) failed mandatory preflight validation. Review {1}." -f $failedRows.Count, $preflightPath) -ForegroundColor Red
@@ -2253,43 +2881,42 @@ function Invoke-BulkTeamsMeetingPolicyAssignment {
     }
 
     $stopOnFirstError = Confirm-Action -Prompt 'Stop on the first execution failure?' -Default Yes
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
     $results = New-Object System.Collections.Generic.List[object]
+    $stopped = $false
     foreach ($item in $preflight) {
         $target = $item.Target
         $policy = $item.Policy
-        $requested = if ($policy.Name -eq 'Global') { 'Global / none' } else { $policy.Name }
-        $correlationId = [guid]::NewGuid().ToString()
-        try {
-            Grant-CsTeamsMeetingPolicy -Identity $target.Identity -PolicyName $policy.GrantName -ErrorAction Stop
-            $verified = Wait-TeamsDirectPolicyValue -Target $target -PropertyName 'TeamsMeetingPolicy' -ExpectedValue $policy.GrantName -MaximumChecks 3
-            $result = if ($verified) { 'Success' } else { 'PendingPropagation' }
-            $results.Add([pscustomobject]@{
-                UserPrincipalName = $target.Identity
-                RequestedPolicy   = $requested
-                Result            = $result
-                Verified          = $verified
-                Message           = if ($verified) { 'Completed and verified.' } else { 'Write accepted; verification is still pending.' }
-                CorrelationId     = $correlationId
-            })
-            Write-AuditRecord -Action 'BulkTeamsMeetingPolicyAssignment' -Target $target -Permission 'TeamsMeetingPolicy' -PreviousState $item.CurrentDirect -RequestedState $requested -Result $result -Verified $verified -CorrelationId $correlationId -Details ("SourceCsv={0}" -f $csvPath)
+        $requested = ConvertTo-TeamsDirectPolicyName $policy.GrantName
+        if ($stopped) {
+            $outcome = New-TeamsChangeOutcome 'TeamsMeetingPolicy' $item.Previous $requested $null $null 'NotAttempted' 'Stopped after a previous row.'
         }
-        catch {
-            $message = Get-ExceptionText $_
-            $results.Add([pscustomobject]@{
-                UserPrincipalName = $target.Identity
-                RequestedPolicy   = $requested
-                Result            = 'Failed'
-                Verified          = $false
-                Message           = $message
-                CorrelationId     = $correlationId
-            })
-            Write-AuditRecord -Action 'BulkTeamsMeetingPolicyAssignment' -Target $target -Permission 'TeamsMeetingPolicy' -PreviousState $item.CurrentDirect -RequestedState $requested -Result 'Failed' -Verified $false -CorrelationId $correlationId -Details ("SourceCsv={0}" -f $csvPath) -ErrorMessage $message
-            if ($stopOnFirstError) { break }
+        else {
+            $readPolicy = { Get-TeamsDirectPolicyValue (Get-CsOnlineUser -Identity $target.Identity -ErrorAction Stop) 'TeamsMeetingPolicy' }
+            try {
+                $previous = Invoke-ReadWithRetry -Operation 'Recheck direct meeting policy before apply' -ScriptBlock $readPolicy
+                $outcome = Invoke-TeamsVerifiedStep -Target $target -Action 'BulkTeamsMeetingPolicyAssignment' -Step 'TeamsMeetingPolicy' `
+                    -Previous $previous -Requested $requested -MaximumChecks 3 -ReadState $readPolicy -DeferAudit `
+                    -WriteAction { Grant-CsTeamsMeetingPolicy -Identity $target.Identity -PolicyName $policy.GrantName -ErrorAction Stop }
+            }
+            catch { $outcome = New-TeamsChangeOutcome 'TeamsMeetingPolicy' $item.Previous $requested $null $false 'Failed' (Get-ExceptionText $_) }
         }
+        Add-ToolkitBatchStep -Batch $batch -RowNumber $item.RowNumber -Operation 'TeamsMeetingPolicy' -Step $outcome.Step `
+            -Target $target -Outcome $outcome -AuditAction 'BulkTeamsMeetingPolicyAssignment'
+        $results.Add([pscustomobject][ordered]@{
+            UserPrincipalName = $target.Identity
+            RequestedPolicy   = if ($requested) { $requested } else { 'None (clear direct)' }
+            Result = $outcome.Result; Verified = $outcome.Verified; Message = Protect-EvidenceError $outcome.Reason
+            CorrelationId = $outcome.CorrelationId; RowNumber = $item.RowNumber; BatchId = $batch.Id
+        })
+        if ($stopOnFirstError -and $outcome.Result -in @('Failed', 'VerificationFailed')) { $stopped = $true }
     }
 
+    Export-ToolkitBatch $batch
     $resultPath = Export-TeamsBulkRows -Rows $results -Prefix 'TeamsMeetingPolicy-BulkResults'
     $results | Format-Table -AutoSize | Out-Host
+    $results | Group-Object Result | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk meeting-policy processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkTeamsVoiceAssignment {
@@ -2318,18 +2945,28 @@ function Invoke-BulkTeamsVoiceAssignment {
     Write-Host 'PhoneNumber is optional. When blank, only the three-policy location bundle is applied.'
     $preflight = New-Object System.Collections.Generic.List[object]
     $seenUsers = @{}
+    $numberRows = @{}
+    for ($index = 0; $index -lt $rows.Count; $index++) {
+        $number = (ConvertTo-PlainString (Get-SafeProperty $rows[$index] 'PhoneNumber')).Trim().ToLowerInvariant()
+        if (-not $number) { continue }
+        if (-not $numberRows.ContainsKey($number)) { $numberRows[$number] = New-Object System.Collections.Generic.List[int] }
+        $numberRows[$number].Add($index + 2)
+    }
+    $rowNumber = 1
     foreach ($row in $rows) {
+        $rowNumber++
         $upn = (ConvertTo-PlainString (Get-SafeProperty $row 'UserPrincipalName')).Trim()
         $site = (ConvertTo-PlainString (Get-SafeProperty $row 'Site')).Trim().ToUpperInvariant()
         $routeInput = (ConvertTo-PlainString (Get-SafeProperty $row 'VoiceRouteType')).Trim()
         $routeType = $script:TeamsVoiceRouteTypes | Where-Object { $_ -eq $routeInput } | Select-Object -First 1
-        $phoneNumber = (ConvertTo-PlainString (Get-SafeProperty $row 'PhoneNumber')).Trim()
+        $phoneNumber = (ConvertTo-PlainString (Get-SafeProperty $row 'PhoneNumber')).Trim().ToLowerInvariant()
         $phoneType = (ConvertTo-PlainString (Get-SafeProperty $row 'PhoneNumberType')).Trim()
         if (-not $phoneType) { $phoneType = 'DirectRouting' }
         $status = 'Ready'
         $message = ''
         $target = $null
         $bundle = $null
+        $phoneState = $null
 
         if (-not $upn -or $upn -notmatch '^[^@\s]+@[^@\s]+$') {
             $status = 'Failed'; $message = 'Missing or invalid UserPrincipalName.'
@@ -2353,6 +2990,10 @@ function Invoke-BulkTeamsVoiceAssignment {
         if ($status -eq 'Ready' -and $phoneNumber -and $script:TeamsPhoneNumberTypes -notcontains $phoneType) {
             $status = 'Failed'; $message = 'Invalid PhoneNumberType.'
         }
+        if ($phoneNumber -and $numberRows[$phoneNumber].Count -gt 1) {
+            $status = 'Failed'
+            $message = ("{0} Duplicate phone number on CSV rows {1}." -f $message, ($numberRows[$phoneNumber] -join ', ')).Trim()
+        }
 
         if ($status -eq 'Ready') {
             $bundle = Get-TeamsVoicePolicyBundle -Site $site -VoiceRouteType $routeType
@@ -2370,14 +3011,22 @@ function Invoke-BulkTeamsVoiceAssignment {
 
         if ($status -eq 'Ready') {
             try {
-                $onlineUser = Get-CsOnlineUser -Identity $upn -ErrorAction Stop
+                $onlineUsers = @(Get-CsOnlineUser -Identity $upn -ErrorAction Stop | Where-Object { $null -ne $_ })
+                if ($onlineUsers.Count -ne 1) { throw 'Teams did not return one live user for the CSV row.' }
+                $onlineUser = $onlineUsers[0]
                 $target = New-TeamsTargetFromOnlineUser -User $onlineUser -RequestedIdentity $upn
                 if ($phoneNumber) {
-                    $onPremLineUri = ConvertTo-PlainString (Get-SafeProperty $onlineUser 'OnPremLineUri')
-                    if ($onPremLineUri) {
-                        throw ("Phone number is controlled by on-premises Active Directory: {0}" -f $onPremLineUri)
+                    if ((Get-SafeProperty $onlineUser 'UserPrincipalName') -ine $upn) {
+                        throw 'Teams user identity mismatch: the phone row did not resolve to the exact CSV UPN.'
                     }
-                    Test-TeamsPhoneNumberAvailableForTarget -Target $target -PhoneNumber $phoneNumber | Out-Null
+                    Assert-TeamsPhoneCloudManaged $onlineUser
+                    $assignments = @(Invoke-ReadWithRetry -Operation 'Read current Teams phone assignments' -ScriptBlock {
+                        Get-CsPhoneNumberAssignment -AssignedPstnTargetId $target.Identity -ErrorAction Stop
+                    })
+                    $phoneState = Get-TeamsPrimaryPhoneState $target $phoneNumber $phoneType $assignments
+                    if ($phoneState.Status -cnotin @('Match', 'Different')) { throw $phoneState.Reason }
+                    Test-TeamsPhoneNumberAvailableForTarget -Target $target -PhoneNumber $phoneNumber -PhoneNumberType $phoneType `
+                        -RejectAlreadyAssigned:($phoneState.Status -ceq 'Different') | Out-Null
                 }
             }
             catch {
@@ -2387,12 +3036,15 @@ function Invoke-BulkTeamsVoiceAssignment {
         }
 
         $preflight.Add([pscustomobject]@{
+            RowNumber         = $rowNumber
             UserPrincipalName = $upn
             PhoneNumber       = $phoneNumber
             PhoneNumberType   = $phoneType
             Site              = $site
             VoiceRouteType    = $routeInput
             CurrentLineUri    = if ($target) { Get-SafeProperty $target.Raw 'LineUri' } else { '' }
+            CurrentPhoneCategories = if ($phoneState) { @($phoneState.Records | ForEach-Object { '{0} ({1})' -f $_.RawNumber, $_.Category }) -join ', ' }
+            PlannedPhone = if ($phoneState -and $status -eq 'Ready') { if ($phoneState.Status -ceq 'Match') { 'NoChange' } else { 'Assign Primary' } }
             CurrentDialPlan   = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TenantDialPlan') } else { '' }
             CurrentVoiceRoutingPolicy = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'OnlineVoiceRoutingPolicy') } else { '' }
             CurrentSbaPolicy  = if ($target) { ConvertTo-TeamsPolicyName (Get-SafeProperty $target.Raw 'TeamsSurvivableBranchAppliancePolicy') } else { '' }
@@ -2407,13 +3059,14 @@ function Invoke-BulkTeamsVoiceAssignment {
     }
 
     $reportColumns = @('UserPrincipalName', 'CurrentLineUri', 'PhoneNumber', 'PhoneNumberType', 'Site', 'VoiceRouteType',
-        'CurrentDialPlan', 'TenantDialPlan', 'CurrentVoiceRoutingPolicy', 'VoiceRoutingPolicy', 'CurrentSbaPolicy', 'SbaPolicy', 'Status', 'Message')
+        'CurrentDialPlan', 'TenantDialPlan', 'CurrentVoiceRoutingPolicy', 'VoiceRoutingPolicy', 'CurrentSbaPolicy', 'SbaPolicy', 'Status', 'Message',
+        'RowNumber', 'CurrentPhoneCategories', 'PlannedPhone')
     $preflightPath = Export-TeamsBulkRows -Rows @($preflight | Select-Object -Property $reportColumns) -Prefix 'TeamsVoice-BulkPreflight'
     if ($BulkPreviewOnly) {
         Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
         return
     }
-    $preflight | Select-Object UserPrincipalName, PhoneNumber, Site, VoiceRouteType, TenantDialPlan, VoiceRoutingPolicy, SbaPolicy, Status, Message | Format-Table -AutoSize | Out-Host
+    $preflight | Select-Object RowNumber, UserPrincipalName, PhoneNumber, CurrentPhoneCategories, PlannedPhone, Site, VoiceRouteType, TenantDialPlan, VoiceRoutingPolicy, SbaPolicy, Status, Message | Format-Table -AutoSize | Out-Host
     $failedRows = @($preflight | Where-Object { $_.Status -ne 'Ready' })
     if ($failedRows.Count -gt 0) {
         Write-Host ("No changes were made because {0} row(s) failed mandatory preflight validation. Review {1}." -f $failedRows.Count, $preflightPath) -ForegroundColor Red
@@ -2425,29 +3078,50 @@ function Invoke-BulkTeamsVoiceAssignment {
         return
     }
     $stopOnFirstError = Confirm-Action -Prompt 'Stop on the first execution failure?' -Default Yes
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
 
     $results = New-Object System.Collections.Generic.List[object]
+    $stopped = $false
     foreach ($item in $preflight) {
-        $rowStatus = 'Success'
-        $messages = New-Object System.Collections.Generic.List[string]
-        try {
-            if ($item.PhoneNumber) {
-                $phoneResult = Set-TeamsPhoneNumberSafe -Target $item.Target -PhoneNumber $item.PhoneNumber -PhoneNumberType $item.PhoneNumberType -SkipConfirmation
-                if ($phoneResult -notin @('Success', 'NoChange', 'PendingPropagation')) { throw 'Phone-number assignment did not complete.' }
-                if ($phoneResult -eq 'PendingPropagation') { $rowStatus = 'PendingPropagation' }
-                $messages.Add("Phone step: $phoneResult.")
+        $steps = @()
+        $haltRow = $stopped
+        if ($item.PhoneNumber) {
+            $requestedPhone = "$($item.PhoneNumber)|$($item.PhoneNumberType)|Primary"
+            if ($haltRow) { $phone = New-TeamsChangeOutcome 'PrimaryPhoneNumber' $null $requestedPhone $null $null 'NotAttempted' 'Stopped after a previous row.' }
+            else {
+                try { $phone = Set-TeamsPhoneNumberSafe -Target $item.Target -PhoneNumber $item.PhoneNumber -PhoneNumberType $item.PhoneNumberType -SkipConfirmation -DeferAudit }
+                catch { $phone = New-TeamsChangeOutcome 'PrimaryPhoneNumber' $null $requestedPhone $null $false 'Failed' (Get-ExceptionText $_) }
             }
-            $bundleResult = Set-TeamsVoicePolicyBundleSafe -Target $item.Target -Bundle $item.Bundle -SkipConfirmation -SkipLiveValidation
-            if ($bundleResult -notin @('Success', 'PendingPropagation')) { throw 'Location voice-policy bundle did not complete.' }
-            if ($bundleResult -eq 'PendingPropagation') { $rowStatus = 'PendingPropagation' }
-            $messages.Add("Location voice-policy bundle: $bundleResult.")
+            $steps += $phone
+            $haltRow = $haltRow -or $phone.Result -in @('Failed', 'VerificationFailed')
         }
-        catch {
-            $rowStatus = 'Failed'
-            $messages.Add((Get-ExceptionText $_))
+        if ($haltRow) {
+            $steps += @(foreach ($planStep in @(Get-TeamsVoicePolicySteps $item.Bundle)) {
+                New-TeamsChangeOutcome $planStep.Property $null (ConvertTo-TeamsDirectPolicyName $planStep.Name) $null $null 'NotAttempted' 'Earlier row or step stopped execution.'
+            })
         }
-
-        $results.Add([pscustomobject]@{
+        else {
+            try { $steps += @(Set-TeamsVoicePolicyBundleSafe -Target $item.Target -Bundle $item.Bundle -SkipConfirmation -SkipLiveValidation -DeferAudit) }
+            catch {
+                $errorText = Get-ExceptionText $_
+                $steps += @(foreach ($planStep in @(Get-TeamsVoicePolicySteps $item.Bundle)) {
+                    New-TeamsChangeOutcome $planStep.Property $null (ConvertTo-TeamsDirectPolicyName $planStep.Name) $null $false 'Failed' $errorText
+                })
+            }
+        }
+        $rowOutcome = Get-TeamsChangeAggregate -Steps $steps
+        foreach ($step in $steps) {
+            $auditAction = switch ($step.Step) {
+                'PrimaryPhoneNumber' { 'SetTeamsPhoneNumber' }
+                'TenantDialPlan' { 'SetTeamsTenantDialPlan' }
+                'OnlineVoiceRoutingPolicy' { 'SetTeamsVoiceRoutingPolicy' }
+                'TeamsSurvivableBranchAppliancePolicy' { 'SetTeamsSbaPolicy' }
+            }
+            Add-ToolkitBatchStep -Batch $batch -RowNumber $item.RowNumber -Operation 'TeamsVoice' -Step $step.Step `
+                -Target $item.Target -Outcome $step -AuditAction $auditAction
+        }
+        $results.Add([pscustomobject][ordered]@{
             UserPrincipalName  = $item.UserPrincipalName
             PhoneNumber        = $item.PhoneNumber
             Site               = $item.Site
@@ -2455,19 +3129,28 @@ function Invoke-BulkTeamsVoiceAssignment {
             TenantDialPlan     = $item.TenantDialPlan
             VoiceRoutingPolicy = $item.VoiceRoutingPolicy
             SbaPolicy          = $item.SbaPolicy
-            Result             = $rowStatus
-            Verified           = $rowStatus -eq 'Success'
-            Message            = $messages -join ' '
+            Result             = $rowOutcome.Result
+            Verified           = $rowOutcome.Verified
+            Message            = @($steps | ForEach-Object { '{0}: {1} {2}' -f $_.Step, $_.Result, (Protect-EvidenceError $_.Reason) }) -join ' | '
+            RowNumber          = $item.RowNumber
+            BatchId            = $batch.Id
+            CorrelationIds     = $steps.CorrelationId -join ';'
         })
-        if ($rowStatus -eq 'Failed' -and $stopOnFirstError) { break }
+        if ($stopOnFirstError -and @($steps | Where-Object { $_.Result -in @('Failed', 'VerificationFailed') }).Count) { $stopped = $true }
     }
 
+    Export-ToolkitBatch $batch
     $resultPath = Export-TeamsBulkRows -Rows $results -Prefix 'TeamsVoice-BulkResults'
     $results | Format-Table -AutoSize | Out-Host
-    $batchStatus = if (@($results | Where-Object Result -eq 'Failed').Count -gt 0) { 'PartialOrFailed' }
+    $results | Group-Object Result | Format-Table Name,Count -AutoSize | Out-Host
+    $batchStatus = if (@($results | Where-Object { $_.Result -in @('Failed', 'Partial', 'VerificationFailed', 'NotAttempted') }).Count -gt 0) { 'PartialOrFailed' }
         elseif (@($results | Where-Object Result -eq 'PendingPropagation').Count -gt 0) { 'PendingPropagation' }
         else { 'Success' }
-    Write-AuditRecord -Action 'BulkTeamsVoiceAssignment' -Target ([pscustomobject]@{ Type = 'BulkCsv'; DisplayName = 'Teams voice CSV'; Identity = $csvPath; ObjectId = ''; SearchText = '' }) -Result $batchStatus -Verified ($batchStatus -eq 'Success') -Details ("Results={0}" -f $resultPath)
+    try {
+        Write-AuditRecord -Action 'BulkTeamsVoiceAssignment' -Target ([pscustomobject]@{ Type = 'BulkCsv'; DisplayName = 'Teams voice CSV' }) `
+            -Result $batchStatus -Verified ($batchStatus -eq 'Success') -Details "BatchId=$($batch.Id);Rows=$($results.Count)"
+    }
+    catch { Write-Warning ('Audit append failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
     Write-Host ("Bulk Teams voice processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Export-TeamsMeetingPolicyAssignments {
@@ -2547,19 +3230,24 @@ function Invoke-TeamsUserMenu {
         Write-Host '[3] Manage Teams phone and voice configuration'
         Write-Host ''
         Write-Host '[4] Select another Teams user'
+        Write-Host '[5] Compare with another user'
         Show-ToolkitNavigationOptions -Service Teams
-        switch ((Read-Host 'Selection').Trim()) {
-            '1' { Show-TeamsUserConfiguration -Target $Target }
-            '2' {
-                $policy = Select-TeamsMeetingPolicy
-                if ($policy) { Set-TeamsMeetingPolicySafe -Target $Target -Policy $policy }
+        try {
+            switch ((Read-Host 'Selection').Trim()) {
+                '1' { Show-TeamsUserConfiguration -Target $Target }
+                '2' {
+                    $policy = Select-TeamsMeetingPolicy
+                    if ($policy) { Set-TeamsMeetingPolicySafe -Target $Target -Policy $policy }
+                }
+                '3' { Invoke-TeamsVoiceMenu -Target $Target }
+                '4' { return 'Another' }
+                '5' { Invoke-TeamsUserComparison -Left $Target }
+                '0' { return 'Another' }
+                '00' { Invoke-ToolkitNavigation -Destination TeamsHome }
+                default { Write-Warning 'Enter a number from 0 through 5.' }
             }
-            '3' { Invoke-TeamsVoiceMenu -Target $Target }
-            '4' { return 'Another' }
-            '0' { return 'Another' }
-            '00' { Invoke-ToolkitNavigation -Destination TeamsHome }
-            default { Write-Warning 'Enter a number from 0 through 4.' }
         }
+        catch { Write-Warning (Get-ExceptionText $_) }
     }
 }
 function Invoke-TeamsUserSelection {
@@ -2674,7 +3362,7 @@ function Invoke-TeamsAdministrationMenu {
         Write-Warning ("Microsoft Teams administration is unavailable. {0}" -f $script:TeamsStartupError)
         return
     }
-    if (-not $script:TeamsPolicyCache -and -not (Initialize-TeamsPolicyDirectory)) { return }
+    if (-not $QuickLookup -and -not $script:TeamsPolicyCache -and -not (Initialize-TeamsPolicyDirectory)) { return }
 
     while ($true) {
         Write-Host ''
@@ -2686,10 +3374,12 @@ function Invoke-TeamsAdministrationMenu {
         Write-Host 'Bulk CSV operations'
         Write-Host '[2] Import meeting-policy assignments from CSV'
         Write-Host '[3] Import phone and voice assignments from CSV'
+        Write-Host '[8] Recheck previous batch (read-only)'
         Write-Host ''
         Write-Host 'Reports and tenant configuration'
         Write-Host '[4] Export meeting-policy assignments to CSV'
         Write-Host '[5] View tenant Teams policy directory'
+        Write-Host '[7] Compare two users'
         Write-Host ''
         Write-Host 'Cached service data'
         Write-Host '[6] Manage / refresh Microsoft Teams cached data'
@@ -2704,9 +3394,11 @@ function Invoke-TeamsAdministrationMenu {
                 '4' { Export-TeamsMeetingPolicyAssignments }
                 '5' { Invoke-TeamsPolicyDirectoryMenu }
                 '6' { Invoke-ManualTeamsCachedDataRefresh }
+                '7' { Invoke-TeamsUserComparison }
+                '8' { Invoke-ToolkitBatchRecheckMenu }
                 '0' { return }
                 '00' { continue }
-                default { Write-Warning 'Enter a number from 0 through 6.' }
+                default { Write-Warning 'Enter a number from 0 through 8.' }
             }
         }
         catch {
@@ -2874,8 +3566,11 @@ function Start-M365TeamsAdmin {
     }
     $script:ConnectionContext = "Microsoft Teams | Tenant: $script:TeamsTenantId | Microsoft 365 account: $script:Administrator"
     Write-Host $script:ConnectionContext -ForegroundColor Green
-    if (-not (Initialize-StandaloneTeamsPolicyDirectory)) { return }
-    if (-not (Initialize-StandaloneTeamsUserDirectory)) { return }
+    if ($QuickLookup -and -not $RefreshCache) { Write-Host 'Quick lookup: user and policy directories deferred until needed.' }
+    else {
+        if (-not (Initialize-StandaloneTeamsPolicyDirectory)) { return }
+        if (-not (Initialize-StandaloneTeamsUserDirectory)) { return }
+    }
     Invoke-TeamsAdministrationMenu
     Write-Host ''
     Write-Host ("Microsoft Teams session finished. Audit log: {0}" -f $script:AuditPath) -ForegroundColor Green

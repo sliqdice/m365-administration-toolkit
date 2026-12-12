@@ -11,7 +11,8 @@ param(
     [string]$ProfilePath = '',
     [switch]$Fresh,
     [switch]$RefreshCache,
-    [switch]$BulkPreviewOnly
+    [switch]$BulkPreviewOnly,
+    [switch]$QuickLookup
 )
 
 Set-StrictMode -Version 2.0
@@ -42,7 +43,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.3.0'
+$script:ToolVersion = '1.4.0'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -295,10 +296,10 @@ function Write-AuditRecord {
         Verified             = $Verified
         CorrelationId        = $CorrelationId
         Details             = $Details
-        ErrorMessage         = $ErrorMessage
+        ErrorMessage         = Protect-EvidenceError $ErrorMessage
     }
 
-    $record | Export-Csv -Path $script:AuditPath -NoTypeInformation -Append -Encoding UTF8
+    $record | Export-Csv -LiteralPath $script:AuditPath -NoTypeInformation -Append -Encoding UTF8 -ErrorAction Stop
 }
 function Confirm-Action {
     param(
@@ -310,6 +311,8 @@ function Confirm-Action {
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
+        if ($answer -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
+        if ($answer -eq '0') { return $false }
         if ([string]::IsNullOrWhiteSpace($answer)) {
             return ($Default -eq 'Yes')
         }
@@ -331,7 +334,7 @@ function Test-SharePointAdminUrl {
     }
     return ($parsed.Scheme -eq 'https' -and
         $parsed.Host -match '^[a-z0-9-]+-admin\.sharepoint\.com$' -and
-        $parsed.AbsolutePath -eq '/')
+        $parsed.AbsolutePath -eq '/' -and $parsed.IsDefaultPort -and -not $parsed.UserInfo -and -not $parsed.Query -and -not $parsed.Fragment)
 }
 function Assert-SharePointCommands {
     $requiredCommands = @(
@@ -553,7 +556,10 @@ function New-SharePointSiteDirectoryCacheSnapshot {
 
     $rawSites = @(Invoke-ReadWithRetry -Operation 'SharePoint and OneDrive site-directory read' -ScriptBlock {
         Get-SPOSite -Limit All -IncludePersonalSite $true -ErrorAction Stop
-    })
+    } | Where-Object { $null -ne $_ })
+    if (@($rawSites | Where-Object { -not (ConvertTo-CanonicalSharePointSiteUrl (Get-SafeProperty $_ 'Url')) }).Count) {
+        throw 'Inventory returned records without valid site URLs. No directory cache was saved.'
+    }
     $sites = @($rawSites | ForEach-Object { ConvertTo-SharePointSiteSummary -Site $_ })
     $cache = [pscustomobject]@{
         SchemaVersion = $script:SharePointSiteCacheSchemaVersion
@@ -602,6 +608,7 @@ function Initialize-SharePointSiteDirectory {
     if (-not $script:SharePointConnected) {
         return $false
     }
+    if ($QuickLookup -and -not (Confirm-Action -Prompt 'This action needs the SharePoint and OneDrive directory. Load it now?' -Default No)) { return $false }
     $cache = New-SharePointSiteDirectoryCacheSnapshot
     Save-SharePointSiteDirectoryCache -Cache $cache
     Write-SharePointSiteDirectoryReadySummary -Cache $cache
@@ -626,6 +633,7 @@ function Read-BulkCsvPath {
 
     while ($true) {
         $path = (Read-Host ("CSV path for {0} (0 to cancel)" -f $Purpose)).Trim().Trim('"')
+        if ($path -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
         if ($path -eq '0') { return '' }
         if (-not $path) {
             Write-Warning 'Enter a CSV path or 0 to cancel.'
@@ -656,16 +664,37 @@ function Assert-BulkCsvColumns {
     }
 }
 function Get-LiveSharePointSite {
-    param([Parameter(Mandatory = $true)][string]$Url)
+    param([Parameter(Mandatory = $true)][string]$Url, [switch]$NoCacheUpdate, [switch]$AllowMissing)
 
-    $site = Invoke-ReadWithRetry -Operation ("SharePoint site read for {0}" -f $Url) -ScriptBlock {
+    $sites = @(Invoke-ReadWithRetry -Operation ("SharePoint site read for {0}" -f $Url) -ScriptBlock {
         Get-SPOSite -Identity $Url -ErrorAction Stop
+    } | Where-Object { $null -ne $_ })
+    if ($AllowMissing -and -not $sites.Count) { return $null }
+    if ($sites.Count -ne 1) {
+        throw ("SharePoint Online did not return exactly one site for {0}." -f $Url)
     }
-    if ($null -eq $site) {
-        throw ("SharePoint Online returned no site for {0}." -f $Url)
+    $site = $sites[0]
+    $key = ConvertTo-CanonicalSharePointSiteUrl $Url
+    if (-not $key -or (ConvertTo-CanonicalSharePointSiteUrl (Get-SafeProperty $site 'Url')) -ne $key) {
+        throw 'The exact site requested was not returned.'
     }
-    Update-SharePointSiteDirectoryCache -Site $site
+    if (-not $NoCacheUpdate) { Update-SharePointSiteDirectoryCache -Site $site }
     return $site
+}
+function ConvertTo-CanonicalSharePointSiteUrl {
+    param([string]$Url)
+    [uri]$parsed = $null
+    if (-not $Url -or $Url -match '[\\\x00-\x20\x7f]' -or $Url -match '(?i)%2f|%5c|/\.{1,2}(?:/|$)' -or
+        -not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -or $parsed.Scheme -ne 'https' -or
+        $parsed.Host -notmatch '^[a-z0-9-]+\.sharepoint\.com$' -or -not $parsed.IsDefaultPort -or
+        $parsed.UserInfo -or $parsed.Query -or $parsed.Fragment) { return $null }
+    return ($parsed.GetLeftPart([UriPartial]::Path).TrimEnd('/').ToLowerInvariant())
+}
+function Get-SharePointStableSiteId {
+    param($Site)
+    $id = ConvertTo-PlainString (Get-SafeProperty $Site 'SiteId')
+    if (Test-ToolkitGuid $id) { return $id.ToLowerInvariant() }
+    return ''
 }
 function New-SharePointSiteTarget {
     param(
@@ -681,7 +710,7 @@ function New-SharePointSiteTarget {
         }
         else { $url }
         Identity    = $url
-        ObjectId    = ConvertTo-PlainString (Get-SafeProperty $Site 'GroupId')
+        ObjectId    = Get-SharePointStableSiteId $Site
         Type        = if ($siteType -eq 'OneDrive') { 'OneDriveSite' } else { 'SharePointSite' }
         SiteType    = $siteType
         SearchText  = $SearchText
@@ -726,16 +755,22 @@ function Get-SharePointSiteSearchScore {
 function Resolve-SharePointSite {
     param([Parameter(Mandatory = $true)][string]$SearchText)
 
-    if (-not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) {
-        throw 'The SharePoint site directory is unavailable.'
-    }
-
     $query = $SearchText.Trim()
-    $key = $query.TrimEnd('/').ToLowerInvariant()
-    if ($script:SharePointSiteExactIndex.ContainsKey($key)) {
-        $summary = $script:SharePointSiteExactIndex[$key]
-        $live = Get-LiveSharePointSite -Url (ConvertTo-PlainString (Get-SafeProperty $summary 'Url'))
-        return New-SharePointSiteTarget -Site $live -SearchText $SearchText
+    $key = ConvertTo-CanonicalSharePointSiteUrl $query
+    if ($key) {
+        try { $site = Get-LiveSharePointSite -Url $query.TrimEnd('/') -AllowMissing }
+        catch {
+            $reason = Get-ExceptionText $_
+            if ($reason -notmatch '(?i)(\b404\b|site .*not found|does not exist|cannot find site)') { throw }
+            $site = $null
+        }
+        if ($site) { return (New-SharePointSiteTarget -Site $site -SearchText $SearchText) }
+        Write-Warning 'No exact site returned. Enter a fragment to explicitly search the directory.'
+        return $null
+    }
+    if ($query -match '^(?i:https?://)') { throw 'Enter a complete HTTPS site URL without a query or fragment.' }
+    if (-not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) {
+        return $null
     }
 
     $tokens = @($query.ToLowerInvariant() -split '\s+' | Where-Object { $_ })
@@ -804,17 +839,21 @@ function Resolve-SharePointSite {
 function Read-SharePointSite {
     while ($true) {
         $text = (Read-Host 'SharePoint site title, URL, owner, template, or OneDrive user (0/00 for SharePoint menu)').Trim()
-        if ($text -eq '0' -or $text -eq '00') { return $null }
+        if ($text -eq '0') { return $null }
+        if ($text -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
         if (-not $text) {
             Write-Warning 'Enter a site search value, 0, 00.'
             continue
         }
-        $target = Resolve-SharePointSite -SearchText $text
-        if ($target) {
-            Write-Host ("Resolved site: {0} <{1}>" -f $target.DisplayName, $target.Identity) -ForegroundColor Green
-            return $target
+        try {
+            $target = Resolve-SharePointSite -SearchText $text
+            if ($target) {
+                Write-Host ("Resolved site: {0} <{1}>" -f $target.DisplayName, $target.Identity) -ForegroundColor Green
+                return $target
+            }
         }
-        Write-Warning ("No cached SharePoint or OneDrive site matched '{0}'. Refresh the service-data caches if the site was created recently." -f $text)
+        catch { Write-Warning (Get-ExceptionText $_); continue }
+        Write-Warning ("No site selected for '{0}'. Try an exact site URL or a different search." -f $text)
     }
 }
 function Show-CurrentSharePointSiteBanner {
@@ -923,7 +962,10 @@ function Get-SharePointSiteAdministrators {
     catch {
         throw ("Site administrators could not be read. Your SharePoint administrator may also need site-collection administrator access to this site. Details: {0}" -f (Get-ExceptionText $_))
     }
-    return @($users | Where-Object { Test-BooleanTrue (Get-SafeProperty $_ 'IsSiteAdmin' $false) } | ForEach-Object {
+    if (@($users | Where-Object { $null -ne $_ -and $null -eq (Get-SafeProperty $_ 'IsSiteAdmin') }).Count) {
+        throw 'SharePoint returned a principal without its site administrator flag. The admin set is incomplete.'
+    }
+    return @($users | Where-Object { $null -ne $_ -and (Test-BooleanTrue (Get-SafeProperty $_ 'IsSiteAdmin')) } | ForEach-Object {
         [pscustomobject][ordered]@{
             DisplayName = ConvertTo-PlainString (Get-SafeProperty $_ 'DisplayName')
             LoginName   = ConvertTo-PlainString (Get-SafeProperty $_ 'LoginName')
@@ -939,10 +981,10 @@ function Test-SharePointSiteAdministrator {
         [Parameter(Mandatory = $true)][string]$UserPrincipalName
     )
 
-    $wanted = $UserPrincipalName.Trim().ToLowerInvariant()
+    $wanted = Get-NormalizedSharePointLogin $UserPrincipalName
     return @((Get-SharePointSiteAdministrators -Target $Target) | Where-Object {
         (Get-NormalizedSharePointLogin (Get-SafeProperty $_ 'LoginName')) -eq $wanted -or
-        (ConvertTo-PlainString (Get-SafeProperty $_ 'Email')).ToLowerInvariant() -eq $wanted
+        (Get-NormalizedSharePointLogin (Get-SafeProperty $_ 'Email')) -eq $wanted
     }).Count -gt 0
 }
 function Show-SharePointSiteAdministrators {
@@ -986,6 +1028,232 @@ function Export-SharePointSiteAdministrators {
     Write-AuditRecord -Action 'ExportSharePointSiteAdmins' -Target $Target -Result 'Success' -Verified $true -Details $path
     Write-Host ("Site-administrator export created: {0}" -f $path) -ForegroundColor Green
 }
+function New-SharePointChangeOutcome {
+    param($Previous, $Requested, $Observed, $WriteAccepted, [string]$Result, [string]$Reason = '', [string]$CorrelationId = ([guid]::NewGuid().ToString()))
+    return [pscustomobject][ordered]@{
+        Previous = $Previous; Requested = $Requested; Observed = $Observed; WriteAccepted = $WriteAccepted
+        Verified = $Result -in @('NoChange', 'Success', 'SuccessAfterVerification')
+        Result = $Result; Reason = $Reason; CorrelationId = $CorrelationId
+        ObservedAtUtc = [datetime]::UtcNow; RetryEligible = $false
+    }
+}
+function Protect-EvidenceError {
+    param([string]$Text)
+    $clean = $Text -replace '(?i)\b(Bearer|Basic|Negotiate)\s+\S+', '$1 [redacted]' `
+        -replace '(?i)(\b(?:access_token|refresh_token|id_token|client_secret|password|authorization|cookie|sig)\b["'']?\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^\s,;&]+)', '$1[redacted]' `
+        -replace '[\x00-\x1f\x7f]+', ' '
+    return $clean.Substring(0, [Math]::Min($clean.Length, 500))
+}
+function Get-ToolkitLedgerColumns {
+    return @('SchemaVersion','Service','TenantKey','ToolVersion','BatchId','TicketRef','RowNumber','CorrelationId','Operation','Step',
+        'TargetId','TargetIdentity','SubjectId','SubjectIdentity','Previous','Requested','Observed','WriteAccepted','Verified','Result','Reason','ObservedAtUtc')
+}
+function Test-ToolkitGuid {
+    param([string]$Value)
+    $id = [guid]::Empty
+    return ([guid]::TryParseExact($Value, 'D', [ref]$id) -and $id -ne [guid]::Empty)
+}
+function Get-ToolkitTenantKey {
+    $key = ConvertTo-CanonicalSharePointSiteUrl $script:SharePointAdminUrl
+    if (-not $script:SharePointConnected -or -not $key -or -not (Test-SharePointAdminUrl $key)) { throw 'A validated, connected SharePoint admin endpoint is required.' }
+    return $key
+}
+function New-ToolkitBatch {
+    $tenantKey = Get-ToolkitTenantKey
+    $ticket = (Read-Host 'Optional ticket reference (Enter to skip; 0 to cancel)').Trim()
+    if ($ticket -eq '0') { return }
+    if ($ticket -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
+    if ($ticket -and $ticket -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') { throw 'Ticket reference must be 1–40 letters, digits, dots, underscores, slashes or dashes.' }
+    return @{ Id = [guid]::NewGuid().ToString(); Ticket = $ticket; TenantKey = $tenantKey; Rows = New-Object System.Collections.Generic.List[object] }
+}
+function ConvertTo-ToolkitLedgerValue {
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    return (ConvertTo-Json -InputObject $Value -Compress -Depth 4)
+}
+function ConvertFrom-ToolkitLedgerValue {
+    param([string]$Value)
+    $parsed = ConvertFrom-Json -InputObject ('{"value":' + $Value + '}') -ErrorAction Stop
+    if ((ConvertTo-ToolkitLedgerValue $parsed.value) -cne $Value) { throw 'Noncanonical state value.' }
+    return $parsed.value
+}
+function Export-ToolkitEvidenceCsv {
+    param([string]$LiteralPath, [string[]]$Columns, [AllowEmptyCollection()][object[]]$Rows = @())
+    $data = @($Rows | Where-Object { $null -ne $_ })
+    if ($data.Count) {
+        $data | Select-Object -Property $Columns | Export-Csv -LiteralPath $LiteralPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    }
+    else { ('"' + ($Columns -join '","') + '"') | Set-Content -LiteralPath $LiteralPath -Encoding UTF8 -ErrorAction Stop }
+}
+function Get-ToolkitExportPath {
+    param([string]$Prefix)
+    Initialize-OutputDirectories
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $path = Join-Path $script:ExportDirectory "$Prefix-$stamp.csv"
+    $index = 0
+    while (Test-Path -LiteralPath $path) { $index++; $path = Join-Path $script:ExportDirectory "$Prefix-$stamp-$index.csv" }
+    return $path
+}
+function Add-ToolkitBatchStep {
+    param($Batch, [int]$RowNumber, [string]$Operation, [string]$Step, $Target, $Subject, $Outcome, [string]$AuditAction)
+    $record = [pscustomobject][ordered]@{
+        SchemaVersion = '1'; Service = $script:CurrentService; TenantKey = $Batch.TenantKey; ToolVersion = $script:ToolVersion
+        BatchId = $Batch.Id; TicketRef = $Batch.Ticket; RowNumber = $RowNumber; CorrelationId = $Outcome.CorrelationId
+        Operation = $Operation; Step = $Step; TargetId = $Target.ObjectId; TargetIdentity = ConvertTo-CanonicalSharePointSiteUrl $Target.Identity
+        SubjectId = ''; SubjectIdentity = Get-NormalizedSharePointLogin (Get-SafeProperty $Subject 'Identity')
+        Previous = ConvertTo-ToolkitLedgerValue $Outcome.Previous; Requested = ConvertTo-ToolkitLedgerValue $Outcome.Requested
+        Observed = ConvertTo-ToolkitLedgerValue $Outcome.Observed; WriteAccepted = $Outcome.WriteAccepted; Verified = $Outcome.Verified
+        Result = $Outcome.Result; Reason = Protect-EvidenceError $Outcome.Reason; ObservedAtUtc = ([datetimeoffset]$Outcome.ObservedAtUtc).ToString('o')
+    }
+    $Batch.Rows.Add($record)
+    $details = "BatchId=$($Batch.Id);RowNumber=$RowNumber;Step=$Step"
+    if ($Batch.Ticket) { $details += ";TicketRef=$($Batch.Ticket)" }
+    try {
+        Write-AuditRecord -Action $AuditAction -Target $Target -Subject $Subject -Permission $Step -PreviousState $Outcome.Previous `
+            -RequestedState $Outcome.Requested -Result $Outcome.Result -Verified $Outcome.Verified -CorrelationId $Outcome.CorrelationId `
+            -Details $details -ErrorMessage $record.Reason
+    }
+    catch { Write-Warning ('Audit append failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Export-ToolkitBatch {
+    param($Batch)
+    try {
+        $path = Get-ToolkitExportPath "Batch-Steps-v1-$($Batch.Id)"
+        Export-ToolkitEvidenceCsv -LiteralPath $path -Columns (Get-ToolkitLedgerColumns) -Rows $Batch.Rows.ToArray()
+        Write-Host ("Batch step ledger: {0}" -f $path)
+    }
+    catch { Write-Warning ('Step-ledger export failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Import-ToolkitBatchLedger {
+    param([string]$Path)
+    $tenant = Get-ToolkitTenantKey
+    $columns = @(Get-ToolkitLedgerColumns)
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)
+    if ($lines.Count -lt 2 -or $lines[0] -cne ('"' + ($columns -join '","') + '"')) {
+        throw 'Use a Batch-Steps-v1 ledger exported by this toolkit, not an input, preview, summary or legacy CSV.'
+    }
+    $shape = '^{0}(?:,{0}){{{1}}}$' -f '(?:"(?:[^"\r\n]|"")*")?', ($columns.Count - 1)
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -cnotmatch $shape) { throw "Malformed step-ledger CSV record at physical line $($i + 1)." }
+    }
+    $rows = @($lines | ConvertFrom-Csv)
+    $batchId = $rows[0].BatchId
+    $correlations = @{}; $steps = @{}; $rowKeys = @{}
+    foreach ($row in $rows) {
+        [int]$number = 0
+        [datetimeoffset]$timestamp = [datetimeoffset]::MinValue
+        if ($row.SchemaVersion -cne '1' -or $row.Service -cne $script:CurrentService -or $row.TenantKey -cne $tenant -or
+            $row.BatchId -cne $batchId -or -not (Test-ToolkitGuid $batchId) -or -not (Test-ToolkitGuid $row.CorrelationId) -or
+            $correlations.ContainsKey($row.CorrelationId) -or -not [int]::TryParse($row.RowNumber, [ref]$number) -or $number -lt 2 -or
+            -not $row.ToolVersion -or $row.TicketRef -cne $rows[0].TicketRef -or $row.Operation -cne $rows[0].Operation -or
+            ($row.TicketRef -and $row.TicketRef -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') -or
+            -not [datetimeoffset]::TryParseExact($row.ObservedAtUtc, 'o', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$timestamp) -or $timestamp.Offset.Ticks -ne 0 -or
+            $row.Result -cnotin @('NoChange','Success','SuccessAfterVerification','PendingPropagation','VerificationFailed','Failed','NotAttempted','Cancelled') -or
+            $row.Verified -cnotin @('True','False') -or $row.WriteAccepted -cnotin @('','True','False') -or
+            (($row.Verified -ceq 'True') -ne ($row.Result -cin @('NoChange','Success','SuccessAfterVerification')))) {
+            throw 'Invalid or mixed step ledger: check schema, service, connected tenant, batch ID, correlation, row and outcome fields.'
+        }
+        $stepKey = "$number|$($row.Step)"
+        if ($steps.ContainsKey($stepKey)) { throw 'Duplicate step for one source row.' }
+        $correlations[$row.CorrelationId] = $true; $steps[$stepKey] = $true
+        try {
+            $requested = ConvertFrom-ToolkitLedgerValue $row.Requested
+            $previous = ConvertFrom-ToolkitLedgerValue $row.Previous
+            $observed = ConvertFrom-ToolkitLedgerValue $row.Observed
+            Assert-ToolkitLedgerStep -Row $row -Requested $requested -Previous $previous -Observed $observed
+        }
+        catch { throw ("Invalid step or recorded value at source row {0}: {1}" -f $number, (Protect-EvidenceError (Get-ExceptionText $_))) }
+        $row | Add-Member NoteProperty RequestedValue $requested
+    }
+    return $rows
+}
+function Invoke-ToolkitBatchRecheck {
+    param([string]$Path, [switch]$IncludeVerified)
+    $original = @(Import-ToolkitBatchLedger $Path)
+    $steps = @($original | Where-Object { $IncludeVerified -or $_.Verified -eq 'False' })
+    $cache = @{}
+    $rows = @(foreach ($step in $steps) {
+        $value = $null; $reason = ''
+        try {
+            $live = Get-ToolkitLiveBatchState -Row $step -Cache $cache
+            $value = $live.Value; $reason = $live.Reason
+            $status = if ($live.Status) { $live.Status }
+                elseif ((ConvertTo-ToolkitLedgerValue $value) -ieq $step.Requested) { 'NowMatches' }
+                else { 'StillDifferent' }
+        }
+        catch { $status = 'Unavailable'; $reason = Get-ExceptionText $_ }
+        [pscustomobject][ordered]@{
+            BatchId = $step.BatchId; Service = $step.Service; TenantKey = $step.TenantKey; RowNumber = $step.RowNumber
+            CorrelationId = $step.CorrelationId; Operation = $step.Operation; Step = $step.Step; TargetIdentity = $step.TargetIdentity
+            SubjectIdentity = $step.SubjectIdentity; Requested = $step.Requested; OriginalResult = $step.Result
+            CurrentObserved = ConvertTo-ToolkitLedgerValue $value; RecheckStatus = $status
+            Reason = Protect-EvidenceError $reason; ObservedAtUtc = [datetime]::UtcNow.ToString('o')
+            ObservedAtLocal = [datetimeoffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    })
+    $outPath = Get-ToolkitExportPath "Batch-Recheck-$($original[0].BatchId)"
+    Export-ToolkitEvidenceCsv -LiteralPath $outPath -Rows $rows -Columns @('BatchId','Service','TenantKey','RowNumber','CorrelationId',
+        'Operation','Step','TargetIdentity','SubjectIdentity','Requested','OriginalResult','CurrentObserved','RecheckStatus','Reason','ObservedAtUtc','ObservedAtLocal')
+    $rows | Format-Table RowNumber, Step, OriginalResult, CurrentObserved, RecheckStatus, Reason -Wrap | Out-Host
+    Write-Host ("Rechecked {0} of {1} step(s). Current state does not establish the cause of the change. New report: {2}" -f $rows.Count,$original.Count,$outPath)
+    return $outPath
+}
+function Invoke-ToolkitBatchRecheckMenu {
+    $path = Read-BulkCsvPath -Purpose 'recheck an existing Batch-Steps-v1 ledger (read-only)'
+    if (-not $path) { return }
+    $all = Confirm-Action -Prompt 'Include previously verified steps? No means unresolved steps only' -Default No
+    Invoke-ToolkitBatchRecheck -Path $path -IncludeVerified:$all | Out-Null
+}
+function Assert-ToolkitLedgerStep {
+    param($Row, $Requested, $Previous, $Observed)
+    if (-not (ConvertTo-CanonicalSharePointSiteUrl $Row.TargetIdentity) -or ($Row.TargetId -and -not (Test-ToolkitGuid $Row.TargetId)) -or $Row.SubjectId) {
+        throw 'Expected a complete HTTPS SharePoint/OneDrive site URL and valid site ID if present.'
+    }
+    switch -CaseSensitive ($Row.Operation) {
+        'SharePointSiteAdmins' {
+            if ($Row.Step -cne 'SiteAdministrator' -or $Row.SubjectIdentity -notmatch '^[^@\s|,]+@[^@\s|,]+\.[^@\s|,]+$' -or
+                $Requested -cnotin @('Enabled','Disabled')) { throw 'Expected a site administrator step for one complete UPN and Enabled/Disabled.' }
+            foreach ($state in @($Previous,$Observed)) { if ($null -ne $state -and $state -cnotin @('Enabled','Disabled')) { throw 'Invalid administrator state.' } }
+        }
+        'SharePointStorageQuota' {
+            if ($Row.Step -cne 'StorageQuotaMB' -or $Row.SubjectIdentity -or -not $Requested) { throw 'Expected a site storage quota step, without a subject.' }
+            foreach ($state in @($Requested,$Previous,$Observed)) {
+                if ($null -eq $state) { continue }
+                if ($state -isnot [string] -or $state -notmatch '^(0|[1-9][0-9]{0,17})\|(0|[1-9][0-9]{0,17})$') { throw 'Quota and warning must be canonical integer MB values.' }
+            }
+            $parts = $Requested -split '\|'
+            if ([long]$parts[0] -le 0 -or [long]$parts[1] -ge [long]$parts[0]) { throw 'Invalid requested quota/warning pair.' }
+        }
+        default { throw 'Unknown SharePoint operation/step pair.' }
+    }
+}
+function Get-ToolkitLiveBatchState {
+    param($Row,[hashtable]$Cache)
+    $url = ConvertTo-CanonicalSharePointSiteUrl $Row.TargetIdentity
+    if (-not $Cache.ContainsKey($url)) {
+        $site = Get-LiveSharePointSite -Url $url -NoCacheUpdate
+        if ((ConvertTo-CanonicalSharePointSiteUrl (Get-SafeProperty $site 'Url')) -ne $url) { throw 'The exact site was not returned.' }
+        $Cache[$url] = @{ Site = $site; Target = New-SharePointSiteTarget $site; Admins = $null }
+    }
+    $entry = $Cache[$url]
+    if ($Row.TargetId -and -not $entry.Target.ObjectId) { throw 'The expected stable site ID was not exposed by the live read.' }
+    if ($Row.TargetId -and $entry.Target.ObjectId -ine $Row.TargetId) { return @{ Value=$null; Status='IdentityMismatch'; Reason='The URL now identifies a different site.' } }
+    if ($Row.Step -eq 'StorageQuotaMB') { $value = Get-SharePointQuotaState $entry.Site }
+    else {
+        if ($null -eq $entry.Admins) { $entry.Admins = @(Get-SharePointSiteAdministrators $entry.Target) }
+        $wanted = Get-NormalizedSharePointLogin $Row.SubjectIdentity
+        $value = if (@($entry.Admins | Where-Object {
+            (Get-NormalizedSharePointLogin $_.LoginName) -eq $wanted -or (Get-NormalizedSharePointLogin $_.Email) -eq $wanted
+        }).Count) { 'Enabled' } else { 'Disabled' }
+    }
+    return @{ Value=$value; Status=''; Reason='' }
+}
+function Show-SharePointChangeOutcome {
+    param($Outcome)
+    if ($Outcome.Verified) { Write-Host ("{0}: requested state verified ({1})." -f $Outcome.Result, $Outcome.Observed) -ForegroundColor Green }
+    else { Write-Warning ("{0}: {1}" -f $Outcome.Result, $Outcome.Reason) }
+}
 function Invoke-SharePointStateChange {
     param(
         [Parameter(Mandatory = $true)][string]$ActionName,
@@ -996,71 +1264,108 @@ function Invoke-SharePointStateChange {
         [Parameter(Mandatory = $true)][scriptblock]$ReadState,
         [Parameter(Mandatory = $true)][scriptblock]$WriteAction,
         [int]$VerificationTimeoutSeconds = 30,
-        [string]$Details = ''
+        [string]$Details = '',
+        [string]$CorrelationId = ([guid]::NewGuid().ToString()),
+        [switch]$DeferAudit
     )
 
-    $lastError = ''
+    $observed = $null
+    $accepted = $null
+    $result = 'Failed'
+    $reason = ''
+    $retryEligible = $false
     for ($attempt = 1; $attempt -le $script:WriteAttemptCount; $attempt++) {
-        $current = ConvertTo-PlainString (& $ReadState)
-        if ($current -ieq $RequestedState) {
-            Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $Details
-            return $true
+        try { $observed = ConvertTo-PlainString (& $ReadState) }
+        catch {
+            $accepted = $false
+            $retryEligible = $false
+            $reason = 'Pre-write read failed: ' + (Get-ExceptionText $_)
+            break
+        }
+        if ($observed -ieq $RequestedState) {
+            $result = 'NoChange'
+            break
         }
         try {
-            & $WriteAction
+            & $WriteAction | Out-Null
+            $accepted = $true
         }
         catch {
-            $lastError = Get-ExceptionText $_
-            $afterError = ConvertTo-PlainString (& $ReadState)
-            if ($afterError -ieq $RequestedState) {
-                $verifiedDetails = 'The desired state was verified after the service returned an error.'
-                if ($Details) { $verifiedDetails = "$Details; $verifiedDetails" }
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $verifiedDetails
-                return $true
+            $writeError = $_
+            $reason = Get-ExceptionText $writeError
+            $rejected = $reason -match '(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?\s*[:=]?\s*|^\s*)(400|401|403|404|409|429)\b|access (?:is )?denied|unauthorized|invalid (?:parameter|argument)|too many requests|rejected'
+            $accepted = if ($rejected) { $false }
+            try { $observed = ConvertTo-PlainString (& $ReadState) }
+            catch {
+                $observed = $null
+                $reason += '; read after write error failed: ' + (Get-ExceptionText $_)
+                $result = if ($rejected) { 'Failed' } else { 'VerificationFailed' }
+                break
             }
-            if (-not (Test-TransientError -ErrorRecord $_) -or $attempt -ge $script:WriteAttemptCount) {
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -Details $Details -ErrorMessage $lastError
-                throw
+            if ($observed -ieq $RequestedState) {
+                $accepted = $null
+                $result = 'SuccessAfterVerification'
+                break
             }
-            $delay = Get-RetryDelaySeconds -ErrorRecord $_ -Attempt $attempt
-            Write-Warning ("The SharePoint change failed temporarily. The state was rechecked and will be retried in {0} second(s)." -f $delay)
+            $result = if ($rejected) { 'Failed' } else { 'VerificationFailed' }
+            $retryEligible = $rejected -and (Test-TransientError $writeError)
+            if (-not $retryEligible -or $attempt -ge $script:WriteAttemptCount) { break }
+            $delay = Get-RetryDelaySeconds -ErrorRecord $writeError -Attempt $attempt
+            Write-Warning ("SharePoint rejected the request temporarily. The state was rechecked; retry in {0} second(s)." -f $delay)
             Start-Sleep -Seconds $delay
             continue
         }
 
         $deadline = (Get-Date).AddSeconds($VerificationTimeoutSeconds)
+        $retryEligible = $false
+        $result = 'PendingPropagation'
+        $reason = 'Write accepted; the requested state was not visible before the verification timeout.'
         do {
-            $current = ConvertTo-PlainString (& $ReadState)
-            if ($current -ieq $RequestedState) {
-                Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Success' -Verified $true -Details $Details
-                return $true
+            try { $observed = ConvertTo-PlainString (& $ReadState) }
+            catch {
+                $observed = $null
+                $result = 'VerificationFailed'
+                $reason = 'Write accepted; read-back failed: ' + (Get-ExceptionText $_)
+                break
+            }
+            if ($observed -ieq $RequestedState) {
+                $result = 'Success'
+                $reason = ''
+                break
             }
             Start-Sleep -Seconds 2
         } while ((Get-Date) -lt $deadline)
-        $lastError = "The requested state '$RequestedState' was not visible before the verification timeout."
-        Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'PendingPropagation' -Verified $false -Details $Details -ErrorMessage $lastError
-        throw $lastError
+        break
     }
 
-    Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState -Result 'Failed' -Verified $false -Details $Details -ErrorMessage $lastError
-    throw $lastError
+    $outcome = New-SharePointChangeOutcome $PreviousState $RequestedState $observed $accepted $result $reason $CorrelationId
+    $outcome.RetryEligible = $retryEligible -and $outcome.Result -eq 'Failed'
+    if (-not $DeferAudit) {
+        try {
+            Write-AuditRecord -Action $ActionName -Target $Target -Subject $Subject -PreviousState $PreviousState -RequestedState $RequestedState `
+                -Result $outcome.Result -Verified $outcome.Verified -CorrelationId $outcome.CorrelationId -Details $Details -ErrorMessage (Protect-EvidenceError $outcome.Reason)
+        }
+        catch { Write-Warning ('Could not append the audit record: ' + (Get-ExceptionText $_)) }
+    }
+    return $outcome
 }
 function Set-SharePointSiteAdministratorSafe {
     param(
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)]$User,
         [Parameter(Mandatory = $true)][bool]$Enabled,
-        [switch]$SkipConfirmation
+        [switch]$SkipConfirmation,
+        [string]$CorrelationId = ([guid]::NewGuid().ToString()),
+        [string]$Details = '',
+        [switch]$DeferAudit
     )
 
     $upn = ConvertTo-PlainString (Get-SafeProperty $User 'Identity')
     $isAdmin = Test-SharePointSiteAdministrator -Target $Target -UserPrincipalName $upn
-    if ($isAdmin -eq $Enabled) {
-        Write-Host ("No change required: {0} is already {1} site collection administrator access." -f $upn, $(if ($Enabled) { 'granted' } else { 'not granted' })) -ForegroundColor Green
-        return 'NoChange'
-    }
+    $requested = if ($Enabled) { 'Enabled' } else { 'Disabled' }
+    $previous = if ($isAdmin) { 'Enabled' } else { 'Disabled' }
 
-    if (-not $Enabled) {
+    if (-not $Enabled -and $isAdmin) {
         $site = Get-LiveSharePointSite -Url $Target.Identity
         $owner = Get-NormalizedSharePointLogin (Get-SafeProperty $site 'Owner')
         if ($owner -eq $upn.ToLowerInvariant()) {
@@ -1072,22 +1377,23 @@ function Set-SharePointSiteAdministratorSafe {
         }
     }
 
-    if (-not $SkipConfirmation) {
+    if ($isAdmin -ne $Enabled -and -not $SkipConfirmation) {
         $verb = if ($Enabled) { 'Grant' } else { 'Remove' }
         $default = if ($Enabled) { 'Yes' } else { 'No' }
         if (-not (Confirm-Action -Prompt ("{0} site collection administrator access for {1} on {2}?" -f $verb, $upn, $Target.Identity) -Default $default)) {
-            return 'Cancelled'
+            return (New-SharePointChangeOutcome $previous $requested $previous $null 'Cancelled' 'Operator declined.' $CorrelationId)
         }
     }
 
-    $requested = if ($Enabled) { 'Enabled' } else { 'Disabled' }
-    $previous = if ($isAdmin) { 'Enabled' } else { 'Disabled' }
-    Invoke-SharePointStateChange -ActionName 'SetSharePointSiteAdministrator' -Target $Target -Subject $User `
-        -PreviousState $previous -RequestedState $requested `
+    $applied = Invoke-SharePointStateChange -ActionName 'SetSharePointSiteAdministrator' -Target $Target -Subject $User `
+        -PreviousState $previous -RequestedState $requested -CorrelationId $CorrelationId -Details $Details -DeferAudit:$DeferAudit `
         -ReadState { if (Test-SharePointSiteAdministrator -Target $Target -UserPrincipalName $upn) { 'Enabled' } else { 'Disabled' } } `
-        -WriteAction { Set-SPOUser -Site $Target.Identity -LoginName $upn -IsSiteCollectionAdmin $Enabled -ErrorAction Stop } | Out-Null
-    Write-Host ("Site collection administrator change completed and verified for {0}." -f $upn) -ForegroundColor Green
-    return 'Success'
+        -WriteAction {
+            if ($isAdmin -eq $Enabled) { throw 'The state changed since the initial read; review and confirm again.' }
+            Set-SPOUser -Site $Target.Identity -LoginName $upn -IsSiteCollectionAdmin $Enabled -ErrorAction Stop
+        }
+    Show-SharePointChangeOutcome $applied
+    return $applied
 }
 function Read-SharePointAdminUser {
     while ($true) {
@@ -1186,7 +1492,10 @@ function Set-SharePointStorageQuotaSafe {
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)][int64]$QuotaMB,
         [Parameter(Mandatory = $true)][ValidateRange(1, 99)][int]$WarningPercent,
-        [switch]$SkipConfirmation
+        [switch]$SkipConfirmation,
+        [string]$CorrelationId = ([guid]::NewGuid().ToString()),
+        [string]$Details = '',
+        [switch]$DeferAudit
     )
 
     $site = Get-LiveSharePointSite -Url $Target.Identity
@@ -1194,19 +1503,17 @@ function Set-SharePointStorageQuotaSafe {
     if ($modeInfo.Mode -match '^(?i:Automatic)$') {
         throw 'This site reports automatic storage management. Per-site quota changes are blocked; this toolkit will not change the tenant-wide storage mode.'
     }
-    $used = [int64](Get-SafeProperty $site 'StorageUsageCurrent' 0)
+    $usedText = Get-SafeProperty $site 'StorageUsageCurrent'
+    if ($null -eq $usedText) { throw 'Current storage usage is unavailable.' }
+    $used = [int64]$usedText
     if ($QuotaMB -le $used) {
         throw ("The requested quota ({0:N0} MB) must be greater than current usage ({1:N0} MB)." -f $QuotaMB, $used)
     }
     $warningMB = [int64][math]::Floor($QuotaMB * ($WarningPercent / 100))
-    $previous = "{0}|{1}" -f (Get-SafeProperty $site 'StorageQuota' 0), (Get-SafeProperty $site 'StorageQuotaWarningLevel' 0)
+    $previous = Get-SharePointQuotaState $site
     $requested = "{0}|{1}" -f $QuotaMB, $warningMB
-    if ($previous -eq $requested) {
-        Write-Host 'No change required: the requested storage quota and warning level are already configured.' -ForegroundColor Green
-        return 'NoChange'
-    }
 
-    if (-not $SkipConfirmation) {
+    if ($previous -ne $requested -and -not $SkipConfirmation) {
         [pscustomobject][ordered]@{
             SiteUrl           = $Target.Identity
             CurrentUsageGB    = [math]::Round($used / 1024, 2)
@@ -1215,21 +1522,32 @@ function Set-SharePointStorageQuotaSafe {
             WarningLevelGB    = [math]::Round($warningMB / 1024, 2)
         } | Format-List | Out-Host
         if (-not (Confirm-Action -Prompt 'Apply this SharePoint storage quota?' -Default No)) {
-            return 'Cancelled'
+            return (New-SharePointChangeOutcome $previous $requested $previous $null 'Cancelled' 'Operator declined.' $CorrelationId)
         }
     }
 
-    Invoke-SharePointStateChange -ActionName 'SetSharePointStorageQuota' -Target $Target `
-        -PreviousState $previous -RequestedState $requested `
+    $outcome = Invoke-SharePointStateChange -ActionName 'SetSharePointStorageQuota' -Target $Target `
+        -PreviousState $previous -RequestedState $requested -CorrelationId $CorrelationId -Details $Details -DeferAudit:$DeferAudit `
         -ReadState {
             $current = Get-LiveSharePointSite -Url $Target.Identity
-            "{0}|{1}" -f (Get-SafeProperty $current 'StorageQuota' 0), (Get-SafeProperty $current 'StorageQuotaWarningLevel' 0)
+            Get-SharePointQuotaState $current
         } `
         -WriteAction {
+            if ($previous -eq $requested) { throw 'The state changed since the initial read; review and confirm again.' }
             Set-SPOSite -Identity $Target.Identity -StorageQuota $QuotaMB -StorageQuotaWarningLevel $warningMB -ErrorAction Stop
-        } | Out-Null
-    Write-Host 'SharePoint storage quota change completed and verified.' -ForegroundColor Green
-    return 'Success'
+        }
+    Show-SharePointChangeOutcome $outcome
+    return $outcome
+}
+function Get-SharePointQuotaState {
+    param($Site)
+    [long]$quota = 0
+    [long]$warning = 0
+    if (-not [long]::TryParse((ConvertTo-PlainString (Get-SafeProperty $Site 'StorageQuota')), [ref]$quota) -or
+        -not [long]::TryParse((ConvertTo-PlainString (Get-SafeProperty $Site 'StorageQuotaWarningLevel')), [ref]$warning)) {
+        throw 'SharePoint did not return integer storage quota and warning values.'
+    }
+    return "$quota|$warning"
 }
 function Reset-OneDriveStorageQuotaSafe {
     param([Parameter(Mandatory = $true)]$Target)
@@ -1316,7 +1634,7 @@ function Set-SharePointLockStateSafe {
     }
     $site = Get-LiveSharePointSite -Url $Target.Identity
     $current = ConvertTo-PlainString (Get-SafeProperty $site 'LockState')
-    if (-not $current) { $current = 'Unlock' }
+    if (-not $current) { throw 'Current lock state is unavailable.' }
     if ($current -ieq $LockState) {
         Write-Host ("No change required: the site lock state is already {0}." -f $LockState) -ForegroundColor Green
         return
@@ -1341,14 +1659,15 @@ function Set-SharePointLockStateSafe {
         return
     }
 
-    Invoke-SharePointStateChange -ActionName 'SetSharePointLockState' -Target $Target `
+    $outcome = Invoke-SharePointStateChange -ActionName 'SetSharePointLockState' -Target $Target `
         -PreviousState $current -RequestedState $LockState `
         -ReadState {
             $state = ConvertTo-PlainString (Get-SafeProperty (Get-LiveSharePointSite -Url $Target.Identity) 'LockState')
-            if ($state) { $state } else { 'Unlock' }
+            if (-not $state) { throw 'Lock state was not returned.' }
+            $state
         } `
-        -WriteAction { Set-SPOSite -Identity $Target.Identity -LockState $LockState -ErrorAction Stop } | Out-Null
-    Write-Host ("SharePoint lock-state change completed and verified: {0}." -f $LockState) -ForegroundColor Green
+        -WriteAction { Set-SPOSite -Identity $Target.Identity -LockState $LockState -ErrorAction Stop }
+    Show-SharePointChangeOutcome $outcome
 }
 function Invoke-SharePointLockMenu {
     param([Parameter(Mandatory = $true)]$Target)
@@ -1399,6 +1718,7 @@ function Set-SharePointCustomScriptStateSafe {
         if ($lockState -in @('ReadOnly', 'NoAccess')) {
             throw ("The site is {0}. Unlock the site first before allowing custom scripts." -f $lockState)
         }
+        if (-not $lockState) { throw 'The current lock state is unavailable. Custom-script enable is blocked.' }
     }
 
     $command = Get-Command Set-SPOSite -ErrorAction Stop
@@ -1415,15 +1735,19 @@ function Set-SharePointCustomScriptStateSafe {
     }
 
     $details = if ($deny) { '' } else { 'Temporary=True;MicrosoftResetsWithinHours=24' }
-    Invoke-SharePointStateChange -ActionName 'SetSharePointCustomScriptState' -Target $Target `
+    $outcome = Invoke-SharePointStateChange -ActionName 'SetSharePointCustomScriptState' -Target $Target `
         -PreviousState $previous -RequestedState $State -Details $details `
-        -ReadState { Get-SharePointCustomScriptState -Site (Get-LiveSharePointSite -Url $Target.Identity) } `
-        -WriteAction { Set-SPOSite -Identity $Target.Identity -DenyAddAndCustomizePages $deny -ErrorAction Stop } | Out-Null
-    Write-Host ("SharePoint custom-script state verified: {0}." -f $State) -ForegroundColor Green
-    if (-not $deny) {
+        -ReadState {
+            $liveState = Get-SharePointCustomScriptState -Site (Get-LiveSharePointSite -Url $Target.Identity)
+            if ($liveState -eq 'Unknown') { throw 'The site custom-script state was not returned.' }
+            $liveState
+        } `
+        -WriteAction { Set-SPOSite -Identity $Target.Identity -DenyAddAndCustomizePages $deny -ErrorAction Stop }
+    Show-SharePointChangeOutcome $outcome
+    if (-not $deny -and $outcome.WriteAccepted -eq $true) {
         Write-Host 'Microsoft resets this site to Blocked within 24 hours.' -ForegroundColor Yellow
     }
-    return 'Success'
+    return $outcome
 }
 function Invoke-SharePointCustomScriptMenu {
     param([Parameter(Mandatory = $true)]$Target)
@@ -1485,11 +1809,9 @@ function Show-SharePointTenantConfiguration {
     } | Format-List | Out-Host
 }
 function Export-SharePointSiteInventory {
-    if (-not $script:SharePointSiteCache) {
-        throw 'The SharePoint site cache is not loaded.'
-    }
+    if (-not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) { return }
     Initialize-OutputDirectories
-    $path = Join-Path $script:ExportDirectory ("SharePointSiteInventory-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $path = Get-ToolkitExportPath 'SharePointSiteInventory'
     @((Get-SafeProperty $script:SharePointSiteCache 'Sites' @()) | ForEach-Object {
         [pscustomobject][ordered]@{
             Title                    = Get-SafeProperty $_ 'Title'
@@ -1509,28 +1831,32 @@ function Export-SharePointSiteInventory {
             CollectionDetail         = 'Session directory cache; use site inspector or live sharing report for exact detailed properties'
             DirectoryLoadedAtLocal   = (Get-SharePointSiteDirectoryLoadedAtLocal -Cache $script:SharePointSiteCache).ToString('yyyy-MM-dd HH:mm:ss zzz')
         }
-    }) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    }) | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
     $target = [pscustomobject]@{ Type = 'SharePointTenant'; DisplayName = $script:SharePointAdminUrl; Identity = $script:SharePointAdminUrl; ObjectId = ''; SearchText = '' }
     Write-AuditRecord -Action 'ExportSharePointSiteInventory' -Target $target -Result 'Success' -Verified $true -Details $path
     Write-Host ("Cached SharePoint and OneDrive inventory exported: {0}" -f $path) -ForegroundColor Green
 }
 function Export-SharePointSharingReport {
-    if (-not $script:SharePointSiteCache) {
-        throw 'The SharePoint site cache is not loaded.'
+    param([AllowEmptyCollection()][object[]]$Sites)
+    if (-not $PSBoundParameters.ContainsKey('Sites') -and -not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) {
+        return
     }
-    $sites = @((Get-SafeProperty $script:SharePointSiteCache 'Sites' @()))
+    if (-not $PSBoundParameters.ContainsKey('Sites')) { $Sites = @((Get-SafeProperty $script:SharePointSiteCache 'Sites' @())) }
+    $sites = @($Sites | Where-Object { $null -ne $_ })
     Write-Warning ("This report performs an exact live read for each of {0:N0} sites and may take a long time." -f $sites.Count)
     if (-not (Confirm-Action -Prompt 'Run the complete live SharePoint sharing report?' -Default No)) {
         return
     }
 
     $rows = New-Object System.Collections.Generic.List[object]
+    $updates = @{}
     for ($index = 0; $index -lt $sites.Count; $index++) {
         $summary = $sites[$index]
         $url = ConvertTo-PlainString (Get-SafeProperty $summary 'Url')
         Write-Progress -Activity 'Reading SharePoint sharing configuration' -Status $url -PercentComplete ((($index + 1) / [math]::Max(1, $sites.Count)) * 100)
         try {
-            $site = Get-LiveSharePointSite -Url $url
+            $site = Get-LiveSharePointSite -Url $url -NoCacheUpdate
+            $updates[(ConvertTo-CanonicalSharePointSiteUrl $url)] = ConvertTo-SharePointSiteSummary $site
             $rows.Add([pscustomobject][ordered]@{
                 Title                         = Get-SafeProperty $site 'Title'
                 Url                           = $url
@@ -1541,8 +1867,8 @@ function Export-SharePointSharingReport {
                 DefaultLinkPermission          = Get-SafeProperty $site 'DefaultLinkPermission'
                 AnonymousLinkExpirationInDays  = Get-SafeProperty $site 'AnonymousLinkExpirationInDays'
                 SharingDomainRestrictionMode   = Get-SafeProperty $site 'SharingDomainRestrictionMode'
-                SharingAllowedDomainList       = Get-SafeProperty $site 'SharingAllowedDomainList'
-                SharingBlockedDomainList       = Get-SafeProperty $site 'SharingBlockedDomainList'
+                SharingAllowedDomainList       = @(Get-SafeProperty $site 'SharingAllowedDomainList') -join ' '
+                SharingBlockedDomainList       = @(Get-SafeProperty $site 'SharingBlockedDomainList') -join ' '
                 LockState                      = Get-SafeProperty $site 'LockState'
                 CollectionStatus               = 'Success'
                 Error                          = ''
@@ -1559,14 +1885,481 @@ function Export-SharePointSharingReport {
         }
     }
     Write-Progress -Activity 'Reading SharePoint sharing configuration' -Completed
+    if ($script:SharePointSiteCache -and $updates.Count) {
+        $merged = @(foreach ($cached in @($script:SharePointSiteCache.Sites)) {
+            $key = ConvertTo-CanonicalSharePointSiteUrl $cached.Url
+            if ($updates.ContainsKey($key)) { $updates[$key]; $updates.Remove($key) } else { $cached }
+        }
+        $updates.Values)
+        $script:SharePointSiteCache.Sites = $merged
+        Save-SharePointSiteDirectoryCache -Cache $script:SharePointSiteCache
+    }
     Initialize-OutputDirectories
-    $path = Join-Path $script:ExportDirectory ("SharePointSharingReport-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    @($rows.ToArray()) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $path = Get-ToolkitExportPath 'SharePointSharingReport'
+    Export-ToolkitEvidenceCsv -LiteralPath $path -Rows $rows.ToArray() -Columns @('Title','Url','SiteType','Owner','SharingCapability',
+        'DefaultSharingLinkType','DefaultLinkPermission','AnonymousLinkExpirationInDays','SharingDomainRestrictionMode','SharingAllowedDomainList',
+        'SharingBlockedDomainList','LockState','CollectionStatus','Error')
     $failed = @($rows.ToArray() | Where-Object { $_.CollectionStatus -eq 'Failed' }).Count
     $target = [pscustomobject]@{ Type = 'SharePointTenant'; DisplayName = $script:SharePointAdminUrl; Identity = $script:SharePointAdminUrl; ObjectId = ''; SearchText = '' }
     Write-AuditRecord -Action 'ExportSharePointSharingReport' -Target $target -Result $(if ($failed) { 'Partial' } else { 'Success' }) -Verified ($failed -eq 0) -Details ("{0}; Failed site reads: {1}" -f $path, $failed)
     Write-Host ("SharePoint sharing report exported: {0}" -f $path) -ForegroundColor Green
     if ($failed) { Write-Warning ("The report contains {0} failed site read(s). Review the CollectionStatus and Error columns." -f $failed) }
+}
+function Get-SharePointSnapshotFields {
+    return @('SiteType','Owner','LockState','StorageQuota','StorageUsageCurrent','StorageQuotaWarningLevel','SharingCapability',
+        'DefaultSharingLinkType','DefaultLinkPermission','AnonymousLinkExpirationInDays','SharingDomainRestrictionMode',
+        'SharingAllowedDomainList','SharingBlockedDomainList','CustomScriptState')
+}
+function ConvertTo-SharePointDomainSet {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    return (@($Value | ForEach-Object { $_ -split '[;,\s]+' } | Where-Object { $_ } |
+        ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique) -join ' ')
+}
+function Write-SharePointCheckpointFile {
+    param([string]$Path, $Data)
+    # Temp and final files are on the same volume. A failed replace leaves the last
+    # committed record intact. A leftover temp file is never loaded as evidence.
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $json = ConvertTo-Json -InputObject $Data -Depth 7 -Compress -ErrorAction Stop
+        [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($true)))
+        if ([IO.File]::Exists($Path)) {
+            # Explicit backup pathname avoids .NET Framework's empty backup-path binding.
+            $backup = "$temporary.bak"
+            [IO.File]::Replace($temporary, $Path, $backup)
+            if ([IO.File]::Exists($backup)) { [IO.File]::Delete($backup) }
+        }
+        else { [IO.File]::Move($temporary, $Path) }
+    }
+    finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+}
+function Read-SharePointCheckpointFile {
+    param([string]$Path)
+    # Keep UTC strings as strings even on PowerShell versions that deserialize ISO dates automatically.
+    $parameters = @{ InputObject = [IO.File]::ReadAllText($Path); ErrorAction = 'Stop' }
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $parameters.DateKind = 'String' }
+    return (ConvertFrom-Json @parameters)
+}
+function Format-SharePointSnapshotUtc {
+    param([datetime]$Time = [datetime]::UtcNow)
+    # ISO style with a space so older ConvertFrom-Json preserves the value as text.
+    return $Time.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+function Get-SharePointSnapshotTargets {
+    param([ValidateSet('All','SharePoint','OneDrive','Explicit')][string]$Scope, [string[]]$Urls)
+    $targets = [ordered]@{}
+    if ($Scope -eq 'Explicit') {
+        foreach ($url in $Urls) {
+            $key = ConvertTo-CanonicalSharePointSiteUrl $url.Trim()
+            if (-not $key) { throw 'Each selected target must be a complete HTTPS SharePoint or OneDrive site URL.' }
+            if (-not $targets.Contains($key)) { $targets[$key] = [pscustomobject]@{ Url=$key; SiteType='' } }
+        }
+        if (-not $targets.Count) { throw 'Supply at least one validated site URL.' }
+        return [pscustomobject]@{ Source='Operator-selected URLs'; LoadedAtUtc=Format-SharePointSnapshotUtc; InventoryComplete=$false; Targets=@($targets.Values) }
+    }
+    # A new scoped capture is based on a fresh enumeration; do not replace the
+    # current interactive directory with a filtered snapshot.
+    $directory = New-SharePointSiteDirectoryCacheSnapshot
+    foreach ($site in $directory.Sites) {
+        if ($Scope -eq 'SharePoint' -and $site.SiteType -eq 'OneDrive') { continue }
+        if ($Scope -eq 'OneDrive' -and $site.SiteType -ne 'OneDrive') { continue }
+        $key = ConvertTo-CanonicalSharePointSiteUrl $site.Url
+        if (-not $key) { throw 'Inventory contained an invalid site URL; a complete scope cannot be claimed.' }
+        if (-not $targets.Contains($key)) { $targets[$key] = [pscustomobject]@{ Url=$key; SiteType=$site.SiteType } }
+    }
+    return [pscustomobject]@{ Source='Fresh Get-SPOSite directory'; LoadedAtUtc=Format-SharePointSnapshotUtc ([datetime]$directory.LoadedAtUtc); InventoryComplete=$true; Targets=@($targets.Values) }
+}
+function New-SharePointSnapshot {
+    param([ValidateSet('All','SharePoint','OneDrive','Explicit')][string]$Scope,$Inventory)
+    Initialize-OutputDirectories
+    $captureId = [guid]::NewGuid().ToString()
+    $path = Join-Path $script:ExportDirectory "SharePointSnapshot-v1-$captureId.manifest.json"
+    $manifest = [pscustomobject][ordered]@{
+        SchemaVersion=1; Service='SharePoint'; TenantKey=Get-ToolkitTenantKey; CaptureId=$captureId
+        Scope=$Scope; InventorySource=$Inventory.Source; InventoryLoadedAtUtc=$Inventory.LoadedAtUtc; InventoryComplete=$Inventory.InventoryComplete
+        Targets=@($Inventory.Targets); ExpectedCount=$Inventory.Targets.Count; StartedAtUtc=Format-SharePointSnapshotUtc
+        Complete=$false; RecordedCount=0; SuccessfulCount=0; FailedCount=0
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::ChangeExtension($path,'records'))
+    Write-SharePointCheckpointFile $path $manifest
+    return $path
+}
+function Test-SharePointObservedUtc {
+    param($Value)
+    [datetimeoffset]$instant = [datetimeoffset]::MinValue
+    return ([datetimeoffset]::TryParseExact([string]$Value,"yyyy-MM-dd HH:mm:ss.fffffff'Z'",[Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AssumeUniversal,[ref]$instant) -and $instant.Offset.Ticks -eq 0)
+}
+function Import-SharePointSnapshot {
+    param([string]$Path)
+    $path = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    $manifest = Read-SharePointCheckpointFile $path
+    if ($manifest.SchemaVersion -ne 1 -or $manifest.Service -cne 'SharePoint' -or $manifest.TenantKey -cne (Get-ToolkitTenantKey) -or
+        -not (Test-ToolkitGuid $manifest.CaptureId) -or [IO.Path]::GetFileName($path) -cne "SharePointSnapshot-v1-$($manifest.CaptureId).manifest.json" -or
+        $manifest.Scope -cnotin @('All','SharePoint','OneDrive','Explicit') -or $manifest.InventoryComplete -isnot [bool] -or
+        ($manifest.Scope -eq 'Explicit' -and $manifest.InventoryComplete) -or $manifest.Complete -isnot [bool] -or
+        -not (Test-SharePointObservedUtc $manifest.StartedAtUtc) -or -not (Test-SharePointObservedUtc $manifest.InventoryLoadedAtUtc) -or
+        $null -eq $manifest.Targets -or $manifest.Targets -isnot [array] -or $manifest.Targets.Count -ne $manifest.ExpectedCount) {
+        throw 'Invalid or incompatible snapshot manifest (check schema, endpoint, filename and scope).'
+    }
+    $recordsDirectory = [IO.Path]::ChangeExtension($path,'records')
+    if (-not [IO.Directory]::Exists($recordsDirectory)) { throw 'The snapshot is missing its companion manifest.records directory.' }
+    $records = @{}
+    $targets = @{}
+    $fields = @(Get-SharePointSnapshotFields)
+    for ($index=0; $index -lt $manifest.Targets.Count; $index++) {
+        $target = $manifest.Targets[$index]
+        $url = ConvertTo-CanonicalSharePointSiteUrl $target.Url
+        if (-not $url -or $url -cne $target.Url -or $targets.ContainsKey($url) -or
+            ($manifest.Scope -eq 'OneDrive' -and $target.SiteType -ne 'OneDrive') -or
+            ($manifest.Scope -eq 'SharePoint' -and ($target.SiteType -eq 'OneDrive' -or -not $target.SiteType)) -or
+            ($manifest.Scope -eq 'Explicit' -and $target.SiteType)) { throw 'Snapshot scope contains an invalid or duplicate target.' }
+        $targets[$url] = $target
+        $file = Join-Path $recordsDirectory ('{0:D8}.json' -f $index)
+        if (-not [IO.File]::Exists($file)) { continue }
+        $record = Read-SharePointCheckpointFile $file
+        if ($record.CaptureId -cne $manifest.CaptureId -or $record.Url -cne $url -or
+            ($record.SiteId -and -not (Test-ToolkitGuid $record.SiteId)) -or
+            $record.Status -cnotin @('Complete','Partial','Unavailable') -or
+            -not (Test-SharePointObservedUtc $record.ObservedAtUtc) -or
+            @($record.Settings.PSObject.Properties.Name).Count -ne $fields.Count) {
+            throw 'Invalid record in snapshot checkpoint. Do not resume or compare this capture.'
+        }
+        foreach ($field in $fields) {
+            if (-not $record.Settings.PSObject.Properties[$field]) { throw 'Snapshot settings schema does not match the capture version.' }
+            $v = $record.Settings.$field
+            if ($null -ne $v -and $v -isnot [string] -and $v -isnot [ValueType]) { throw 'Snapshot field is not a scalar value.' }
+        }
+        $records[$url] = $record
+    }
+    if ($manifest.Complete -and $records.Count -ne $manifest.ExpectedCount) { throw 'A complete snapshot is missing checkpoint records.' }
+    return [pscustomobject]@{ Manifest=$manifest; Path=$path; RecordsDirectory=$recordsDirectory; Targets=$targets; Records=$records }
+}
+function Get-SharePointSnapshotSiteRecord {
+    param($Target,[string]$CaptureId)
+    $fields = @(Get-SharePointSnapshotFields)
+    $settings = [ordered]@{}
+    foreach ($field in $fields) { $settings[$field] = $null }
+    $record = [pscustomobject][ordered]@{
+        CaptureId=$CaptureId; Url=$Target.Url; SiteId=''; ExpectedSiteType=$Target.SiteType
+        Status='Unavailable'; Reason=''; ObservedAtUtc=''; Settings=[pscustomobject]$settings
+    }
+    try {
+        $site = Get-LiveSharePointSite -Url $Target.Url -NoCacheUpdate
+        $record.SiteId = Get-SharePointStableSiteId $site
+        foreach ($field in $fields) {
+            $value = Get-SafeProperty $site $field
+            switch ($field) {
+                'SiteType' { $value = Get-SharePointSiteType $site }
+                'Owner' { if ($null -ne $value) { $value = Get-NormalizedSharePointLogin $value } }
+                'CustomScriptState' {
+                    $value = Get-SharePointCustomScriptState $site
+                    if ($value -eq 'Unknown') { $value = $null }
+                }
+                { $_ -in @('SharingAllowedDomainList','SharingBlockedDomainList') } {
+                    $property = $site.PSObject.Properties[$field]
+                    # Keep a returned empty list distinct from a field not exposed at all.
+                    $value = if ($property -and $null -ne $property.Value) { ConvertTo-SharePointDomainSet @($property.Value | Where-Object { $null -ne $_ }) }
+                }
+                { $_ -in @('StorageQuota','StorageUsageCurrent','StorageQuotaWarningLevel','AnonymousLinkExpirationInDays') } {
+                    [long]$units = 0
+                    $value = if ($null -ne $value -and [long]::TryParse([string]$value,[ref]$units)) { $units }
+                }
+                default { if ($null -ne $value) { $value = ConvertTo-PlainString $value } }
+            }
+            $record.Settings.$field = $value
+        }
+        $missing = @($fields | Where-Object { $null -eq $record.Settings.$_ })
+        $record.Status = if ($missing.Count) { 'Partial' } else { 'Complete' }
+        if ($missing.Count) { $record.Reason = 'Not returned: ' + ($missing -join ', ') }
+    }
+    catch {
+        if ($_.Exception -is [OperationCanceledException] -or (Test-ToolkitNavigationException $_)) { throw }
+        $record.Reason = Protect-EvidenceError (Get-ExceptionText $_)
+    }
+    $record.ObservedAtUtc = Format-SharePointSnapshotUtc
+    return $record
+}
+function Export-SharePointSnapshotData {
+    param($Snapshot)
+    $manifest = $Snapshot.Manifest
+    $fields = @(Get-SharePointSnapshotFields)
+    $rows = @(foreach ($target in $manifest.Targets) {
+        $record = $Snapshot.Records[$target.Url]
+        if (-not $record) { continue }
+        $row = [ordered]@{
+            SchemaVersion=$manifest.SchemaVersion; Service=$manifest.Service; TenantKey=$manifest.TenantKey; CaptureId=$manifest.CaptureId
+            Scope=$manifest.Scope; ScopeComplete=$manifest.Complete; Url=$record.Url; SiteId=$record.SiteId
+            CollectionStatus=$record.Status; Error=$record.Reason; ObservedAtUtc=$record.ObservedAtUtc
+            ObservedAtLocal=([datetimeoffset]$record.ObservedAtUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+        foreach ($field in $fields) { $row[$field] = $record.Settings.$field }
+        [pscustomobject]$row
+    })
+    $path = Get-ToolkitExportPath "SharePointSnapshot-Data-$($manifest.CaptureId)"
+    Export-ToolkitEvidenceCsv -LiteralPath $path -Rows $rows -Columns (@('SchemaVersion','Service','TenantKey','CaptureId','Scope','ScopeComplete',
+        'Url','SiteId','CollectionStatus','Error','ObservedAtUtc','ObservedAtLocal') + $fields)
+    Write-Host ("Snapshot data: {0}" -f $path)
+    return $path
+}
+function Update-SharePointSnapshot {
+    param([string]$Path, [switch]$RetryFailed)
+    $snapshot = Import-SharePointSnapshot $Path
+    $manifest = $snapshot.Manifest
+    # One writer per checkpoint. The OS releases this lock even if PowerShell is interrupted.
+    $lockFile = Join-Path $snapshot.RecordsDirectory 'capture.lock'
+    $handle = [IO.File]::Open($lockFile,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        # Reload under the lock in case a different process finished before we acquired it.
+        $snapshot = Import-SharePointSnapshot $Path
+        $manifest = $snapshot.Manifest
+        try {
+            for ($index=0; $index -lt $manifest.Targets.Count; $index++) {
+                $target = $manifest.Targets[$index]
+                $old = $snapshot.Records[$target.Url]
+                if ($old -and ($old.Status -ne 'Unavailable' -or -not $RetryFailed)) { continue }
+                Write-Progress -Activity 'Reading exact site settings' -Status $target.Url `
+                    -PercentComplete (100 * $index / [math]::Max(1,$manifest.ExpectedCount))
+                $record = Get-SharePointSnapshotSiteRecord $target $manifest.CaptureId
+                Write-SharePointCheckpointFile (Join-Path $snapshot.RecordsDirectory ('{0:D8}.json' -f $index)) $record
+                $snapshot.Records[$target.Url] = $record
+            }
+        }
+        finally {
+            Write-Progress -Activity 'Reading exact site settings' -Completed
+            $manifest.RecordedCount = $snapshot.Records.Count
+            $manifest.FailedCount = @($snapshot.Records.Values | Where-Object Status -eq 'Unavailable').Count
+            $manifest.SuccessfulCount = $manifest.RecordedCount - $manifest.FailedCount
+            $manifest.Complete = $manifest.RecordedCount -eq $manifest.ExpectedCount
+            Write-SharePointCheckpointFile $snapshot.Path $manifest
+        }
+    }
+    finally { $handle.Dispose() }
+    Write-Host ("Capture {0}: {1}/{2} recorded; {3} site read(s) unavailable." -f $manifest.CaptureId,$manifest.RecordedCount,$manifest.ExpectedCount,$manifest.FailedCount)
+    return $snapshot
+}
+function Compare-SharePointSnapshots {
+    param($Previous,$Current)
+    if ($Previous.Manifest.SchemaVersion -ne 1 -or $Current.Manifest.SchemaVersion -ne 1 -or
+        $Previous.Manifest.Service -cne 'SharePoint' -or $Current.Manifest.Service -cne 'SharePoint' -or
+        -not $Previous.Manifest.TenantKey -or $Previous.Manifest.TenantKey -cne $Current.Manifest.TenantKey) {
+        throw 'Cannot compare snapshots from different tenants or incompatible schemas.'
+    }
+    $previousIds = @{}; $currentIds = @{}; $paired = @{}
+    foreach ($entry in $Previous.Records.Values) {
+        if ($entry.SiteId) {
+            if ($previousIds.ContainsKey($entry.SiteId)) { throw 'Previous snapshot contains duplicate stable site IDs.' }
+            $previousIds[$entry.SiteId] = $entry.Url
+        }
+    }
+    foreach ($entry in $Current.Records.Values) {
+        if ($entry.SiteId) {
+            if ($currentIds.ContainsKey($entry.SiteId)) { throw 'Current snapshot contains duplicate stable site IDs.' }
+            $currentIds[$entry.SiteId] = $entry.Url
+        }
+    }
+    $pairs = @(foreach ($url in @($Previous.Targets.Keys | Sort-Object)) {
+        $before = $Previous.Records[$url]
+        $afterUrl = if ($before -and $before.SiteId -and $currentIds.ContainsKey($before.SiteId)) { $currentIds[$before.SiteId] } else { $url }
+        $after = $Current.Records[$afterUrl]
+        $expected = $Current.Targets.ContainsKey($afterUrl)
+        if ($before -and $after -and $before.SiteId -and $after.SiteId -and $before.SiteId -ine $after.SiteId) {
+            [pscustomobject]@{ PreviousUrl=$url; CurrentUrl=''; Before=$before; After=$null; BaseStatus='Unavailable'; Reason='The old URL now has a different stable site ID.' }
+            continue
+        }
+        if ($expected) { $paired[$afterUrl] = $true }
+        $reason = ''
+        $status = if ($expected) {
+            if (-not $before -or -not $after -or $before.Status -eq 'Unavailable' -or $after.Status -eq 'Unavailable') { 'Unavailable' } else { 'ObservedBoth' }
+        }
+        else {
+            $siteType = if ($before -and $before.Settings.SiteType) { $before.Settings.SiteType } else { $Previous.Targets[$url].SiteType }
+            if ($Current.Manifest.Scope -eq 'Explicit' -or ($siteType -eq 'OneDrive' -and $Current.Manifest.Scope -eq 'SharePoint') -or
+                ($siteType -and $siteType -ne 'OneDrive' -and $Current.Manifest.Scope -eq 'OneDrive')) { 'NotInCurrentScope' }
+            elseif ($Current.Manifest.InventoryComplete -and ($siteType -or $Current.Manifest.Scope -eq 'All')) { 'MissingFromInventory' }
+            else { 'Unavailable' }
+        }
+        if ($status -eq 'Unavailable') { $reason = 'Previous or current settings were unreadable or not yet recorded.' }
+        elseif ($status -eq 'MissingFromInventory') { $reason = 'Not listed in the fresh scoped inventory; this is not evidence of deletion.' }
+        [pscustomobject]@{ PreviousUrl=$url; CurrentUrl=$(if ($expected) { $afterUrl }); Before=$before; After=$after; BaseStatus=$status; Reason=$reason }
+    }
+    foreach ($url in @($Current.Targets.Keys | Sort-Object)) {
+        if ($paired.ContainsKey($url)) { continue }
+        $record = $Current.Records[$url]
+        $status = if ($record -and $record.Status -ne 'Unavailable') { 'NewlyObserved' } else { 'Unavailable' }
+        [pscustomobject]@{ PreviousUrl=''; CurrentUrl=$url; Before=$null; After=$record; BaseStatus=$status; Reason='No compatible previous observation; not evidence of creation.' }
+    })
+    $differences = New-Object System.Collections.Generic.List[object]
+    $coverage = @(foreach ($pair in $pairs) {
+        $before = $pair.Before; $after = $pair.After
+        $beforeTime = Get-SafeProperty $before 'ObservedAtUtc'
+        $afterTime = Get-SafeProperty $after 'ObservedAtUtc'
+        $changes = 0; $unknown = 0
+        $fields = if ($pair.BaseStatus -eq 'ObservedBoth') { @('Url') + @(Get-SharePointSnapshotFields) } else { @('(site coverage)') }
+        foreach ($field in $fields) {
+            $a = $null; $b = $null
+            if ($field -eq 'Url') { $a = $pair.PreviousUrl; $b = $pair.CurrentUrl }
+            elseif ($field -ne '(site coverage)') {
+                $a = $before.Settings.$field
+                $b = $after.Settings.$field
+                if ($field -in @('SharingAllowedDomainList','SharingBlockedDomainList')) {
+                    $a = ConvertTo-SharePointDomainSet $a; $b = ConvertTo-SharePointDomainSet $b
+                }
+            }
+            $status = $pair.BaseStatus
+            $reason = $pair.Reason
+            if ($status -eq 'ObservedBoth') {
+                if ($null -eq $a -or $null -eq $b) { $status='Unavailable'; $reason='Setting missing from one or both reads.' }
+                elseif ($a -ine $b) { $status='Changed'; $changes++ }
+                else { $status='Unchanged' }
+            }
+            if ($status -eq 'Unavailable') { $unknown++ }
+            $differences.Add([pscustomobject][ordered]@{
+                PreviousUrl=$pair.PreviousUrl; CurrentUrl=$pair.CurrentUrl; Setting=$field; PreviousValue=$a; CurrentValue=$b
+                PreviousObservedAtUtc=$beforeTime; CurrentObservedAtUtc=$afterTime; Status=$status; Reason=$reason
+            })
+        }
+        [pscustomobject][ordered]@{
+            PreviousUrl=$pair.PreviousUrl; CurrentUrl=$pair.CurrentUrl; PreviousCaptureId=$Previous.Manifest.CaptureId
+            CurrentCaptureId=$Current.Manifest.CaptureId; PreviousScope=$Previous.Manifest.Scope; CurrentScope=$Current.Manifest.Scope
+            PreviousComplete=$Previous.Manifest.Complete; CurrentComplete=$Current.Manifest.Complete; PreviousRead=Get-SafeProperty $before 'Status'
+            CurrentRead=Get-SafeProperty $after 'Status'; PreviousObservedAtUtc=$beforeTime; CurrentObservedAtUtc=$afterTime
+            Status=if ($pair.BaseStatus -ne 'ObservedBoth') { $pair.BaseStatus } elseif ($changes) { 'Changed' } elseif ($unknown) { 'Unavailable' } else { 'Unchanged' }
+            ChangedFields=$changes; UnknownFields=$unknown; Reason=$pair.Reason
+            PreviousError=Get-SafeProperty $before 'Reason'; CurrentError=Get-SafeProperty $after 'Reason'
+        }
+    })
+    return [pscustomobject]@{ Differences=$differences.ToArray(); Coverage=$coverage }
+}
+function Read-SharePointSnapshotPath {
+    param([string]$Purpose)
+    $value = (Read-Host "$Purpose manifest.json path (0 to cancel)").Trim().Trim('"')
+    if ($value -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
+    if (-not $value -or $value -eq '0') { return }
+    return $value
+}
+function Invoke-SharePointSnapshotCaptureMenu {
+    Write-Host '[1] Fresh directory: all sites'
+    Write-Host '[2] Fresh directory: SharePoint only'
+    Write-Host '[3] Fresh directory: OneDrive only'
+    Write-Host '[4] Explicit list of site URLs'
+    Write-Host '[5] Resume an existing checkpoint'
+    Show-ToolkitNavigationOptions -Service SharePoint
+    $scope = switch ((Read-Host 'Selection').Trim()) {
+        '1' { 'All' } '2' { 'SharePoint' } '3' { 'OneDrive' } '4' { 'Explicit' } '5' { 'Resume' }
+        '0' { return } '00' { Invoke-ToolkitNavigation -Destination SharePointHome }
+        default { Write-Warning 'Select a displayed option.'; return }
+    }
+    if ($scope -eq 'Resume') {
+        $path = Read-SharePointSnapshotPath 'Checkpoint to resume'
+        if (-not $path) { return }
+        $prior = Import-SharePointSnapshot $path
+        $failures = @($prior.Records.Values | Where-Object Status -eq 'Unavailable').Count
+        $remaining = $prior.Manifest.ExpectedCount - $prior.Records.Count
+        Write-Host ("Frozen scope: {0} | source: {1} at {2} | {3} not yet read; {4} failed reads." -f $prior.Manifest.Scope,$prior.Manifest.InventorySource,
+            ([datetimeoffset]$prior.Manifest.InventoryLoadedAtUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'),$remaining,$failures)
+        $retry = $failures -gt 0 -and (Confirm-Action -Prompt 'Retry failed reads as well as any unread targets?' -Default No)
+        if (($remaining -gt 0 -or $retry) -and -not (Confirm-Action -Prompt "Resume this frozen scope; up to $($remaining + $(if ($retry) { $failures } else { 0 })) exact site reads (plus retries)?" -Default No)) { return }
+        $capture = Update-SharePointSnapshot -Path $path -RetryFailed:$retry
+    }
+    else {
+        $urls = @()
+        if ($scope -eq 'Explicit') {
+            $inputText = (Read-Host 'Enter complete site URLs separated by commas (0 to cancel)').Trim()
+            if (-not $inputText -or $inputText -eq '0') { return }
+            if ($inputText -eq '00') { Invoke-ToolkitNavigation -Destination SharePointHome }
+            $urls = @($inputText -split ',')
+        }
+        elseif (-not (Confirm-Action -Prompt 'Enumerate the tenant site directory fresh, before selecting the exact reads?' -Default No)) { return }
+        $inventory = Get-SharePointSnapshotTargets $scope $urls
+        Write-Host ("Scope: {0} | source: {1} at {2} | estimated exact reads: {3:N0} (before retries)." -f $scope,$inventory.Source,
+            ([datetimeoffset]$inventory.LoadedAtUtc).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz'),$inventory.Targets.Count)
+        if (-not (Confirm-Action -Prompt 'Start this checkpointed read-only capture?' -Default No)) { return }
+        $path = New-SharePointSnapshot $scope $inventory
+        Write-Host ("Manifest: {0} (keep its .records folder alongside it)" -f $path)
+        $capture = Update-SharePointSnapshot $path
+    }
+    Export-SharePointSnapshotData $capture | Out-Null
+    Write-Host 'Site configuration is not evidence of actual sharing activity.'
+}
+function Invoke-SharePointSnapshotCompareMenu {
+    $leftPath = Read-SharePointSnapshotPath 'Previous snapshot'
+    if (-not $leftPath) { return }
+    $rightPath = Read-SharePointSnapshotPath 'Current snapshot'
+    if (-not $rightPath) { return }
+    $left = Import-SharePointSnapshot $leftPath
+    $right = Import-SharePointSnapshot $rightPath
+    $result = Compare-SharePointSnapshots $left $right
+    $changes = @($result.Differences | Where-Object Status -ne 'Unchanged')
+    $result.Coverage | Group-Object Status | Format-Table Count, Name -AutoSize | Out-Host
+    $changes | Select-Object -First 50 | Format-Table PreviousUrl,CurrentUrl,Setting,PreviousValue,CurrentValue,Status -Wrap | Out-Host
+    if ($changes.Count -gt 50) { Write-Host 'Showing up to 50 rows; export the full differences and coverage.' }
+    Write-Host 'Absent, excluded or unreadable sites do not establish deletion.'
+    if (Confirm-Action -Prompt 'Export separate differences and coverage CSVs?' -Default No) {
+        $runId = [guid]::NewGuid().ToString()
+        $path = Get-ToolkitExportPath "SharePointSnapshot-Differences-$runId"
+        Export-ToolkitEvidenceCsv -LiteralPath $path -Rows $changes -Columns @('PreviousUrl','CurrentUrl','Setting','PreviousValue','CurrentValue',
+            'PreviousObservedAtUtc','CurrentObservedAtUtc','Status','Reason')
+        $coverage = Get-ToolkitExportPath "SharePointSnapshot-Coverage-$runId"
+        Export-ToolkitEvidenceCsv -LiteralPath $coverage -Rows $result.Coverage -Columns @('PreviousUrl','CurrentUrl','PreviousCaptureId',
+            'CurrentCaptureId','PreviousScope','CurrentScope','PreviousComplete','CurrentComplete','PreviousRead','CurrentRead','PreviousObservedAtUtc',
+            'CurrentObservedAtUtc','Status','ChangedFields','UnknownFields','Reason','PreviousError','CurrentError')
+        Write-Host ("Differences: {0}; coverage: {1}" -f $path,$coverage)
+    }
+}
+function Get-SharePointCustomScriptHistory {
+    $tenant = Get-ToolkitTenantKey
+    if (-not (Test-Path -LiteralPath $script:AuditDirectory -PathType Container)) { return }
+    $header = 'TimestampLocal,TimestampUtc,ToolVersion,Administrator,WindowsUser,TenantId,TenantEndpoint,Action,TargetType,TargetDisplayName,TargetIdentity,TargetObjectId,TargetSearchText,SubjectDisplayName,SubjectIdentity,SubjectObjectId,SubjectType,SubjectSearchText,Permission,PreviousState,RequestedState,Result,Verified,CorrelationId,Details,ErrorMessage'
+    $latest = @{}
+    foreach ($file in @(Get-ChildItem -LiteralPath $script:AuditDirectory -File -Filter 'M365-SharePointAdmin-Audit-v2-*.csv' | Sort-Object Name)) {
+        $actualHeader = [string](Get-Content -LiteralPath $file.FullName -TotalCount 1)
+        if ($actualHeader.Replace('"','') -cne $header) { continue }
+        foreach ($row in @(Import-Csv -LiteralPath $file.FullName -Encoding UTF8)) {
+            if ($row.Action -cne 'SetSharePointCustomScriptState' -or
+                (ConvertTo-CanonicalSharePointSiteUrl $row.TenantEndpoint) -cne $tenant -or $row.RequestedState -cnotin @('Allowed','Blocked')) { continue }
+            $url = ConvertTo-CanonicalSharePointSiteUrl $row.TargetIdentity
+            [datetimeoffset]$when = [datetimeoffset]::MinValue
+            if (-not $url -or -not [datetimeoffset]::TryParseExact($row.TimestampUtc, 'yyyy-MM-dd HH:mm:ssZ',
+                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$when)) { continue }
+            if (-not $latest.ContainsKey($url) -or $latest[$url].RecordedAtUtc -le $when) {
+                $latest[$url] = [pscustomobject]@{ Url=$url; RequestedState=$row.RequestedState; RecordedResult=$row.Result; RecordedAtUtc=$when }
+            }
+        }
+    }
+    return @($latest.Values | Sort-Object Url)
+}
+function Get-SharePointCustomScriptReview {
+    param([AllowEmptyCollection()][object[]]$History)
+    foreach ($entry in $History) {
+        $status = 'Unknown'; $reason = ''
+        try {
+            $site = Get-LiveSharePointSite -Url $entry.Url -NoCacheUpdate
+            $status = Get-SharePointCustomScriptState $site
+            if ($status -eq 'Unknown') { $reason = 'The exact site read did not expose the custom-script state.' }
+        }
+        catch { $reason = Protect-EvidenceError (Get-ExceptionText $_) }
+        [pscustomobject][ordered]@{
+            TenantEndpoint=Get-ToolkitTenantKey; Url=$entry.Url; LastRecordedRequest=$entry.RequestedState; LastRecordedResult=$entry.RecordedResult
+            LastRecordedAtUtc=$entry.RecordedAtUtc.ToUniversalTime().ToString('o')
+            LastRecordedAtLocal=$entry.RecordedAtUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+            LiveState=$status; ObservedAtUtc=[datetime]::UtcNow.ToString('o')
+            ObservedAtLocal=[datetimeoffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); Reason=$reason
+        }
+    }
+}
+function Invoke-SharePointCustomScriptReview {
+    $history = @(Get-SharePointCustomScriptHistory)
+    Write-Host 'Scope: matching SharePoint audit v2 files under this output root, not tenant-wide history.'
+    Write-Host 'Microsoft resets Allowed within 24 hours. This is an upper bound, not a countdown. This report never changes settings.'
+    if (-not $history.Count) { Write-Host 'No matching local history for the connected endpoint.'; return }
+    if (-not (Confirm-Action -Prompt "Read live custom-script settings for $($history.Count) site(s) in this local history?" -Default No)) { return }
+    $rows = @(Get-SharePointCustomScriptReview $history)
+    $rows | Format-Table Url,LastRecordedRequest,LastRecordedAtLocal,LiveState,ObservedAtLocal,Reason -Wrap | Out-Host
+    if (Confirm-Action -Prompt 'Export these current observations and local history references?' -Default No) {
+        Export-BulkSharePointRows -Rows $rows -Prefix 'SharePointCustomScriptReview' | Out-Null
+    }
 }
 function Invoke-SharePointReportsMenu {
     while ($true) {
@@ -1575,14 +2368,20 @@ function Invoke-SharePointReportsMenu {
         Write-Host '[1] View tenant configuration'
         Write-Host '[2] Export cached SharePoint and OneDrive inventory to CSV'
         Write-Host '[3] Export live site-sharing configuration to CSV'
+        Write-Host '[4] Capture or resume a site snapshot'
+        Write-Host '[5] Compare two snapshots'
+        Write-Host '[6] Review custom-script windows'
         Show-ToolkitNavigationOptions -Service SharePoint -BackLabel 'SharePoint Online administration'
         switch ((Read-Host 'Selection').Trim()) {
             '1' { Show-SharePointTenantConfiguration }
             '2' { Export-SharePointSiteInventory }
             '3' { Export-SharePointSharingReport }
+            '4' { Invoke-SharePointSnapshotCaptureMenu }
+            '5' { Invoke-SharePointSnapshotCompareMenu }
+            '6' { Invoke-SharePointCustomScriptReview }
             '0' { return }
             '00' { Invoke-ToolkitNavigation -Destination SharePointHome }
-            default { Write-Warning 'Enter a number from 0 through 3.' }
+            default { Write-Warning 'Enter a number from 0 through 6.' }
         }
     }
 }
@@ -1636,20 +2435,20 @@ function Export-BulkSharePointRows {
         [Parameter(Mandatory = $true)][string]$Prefix
     )
 
-    Initialize-OutputDirectories
-    $path = Join-Path $script:ExportDirectory ("{0}-{1}.csv" -f $Prefix, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    @($Rows) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $path = Get-ToolkitExportPath $Prefix
+    @($Rows) | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
     Write-Host ("CSV created: {0}" -f $path) -ForegroundColor Green
     return $path
 }
 function Resolve-BulkSharePointSiteTarget {
     param([Parameter(Mandatory = $true)][string]$Url)
 
-    [uri]$parsed = $null
-    if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -or $parsed.Scheme -ne 'https') {
+    $key = ConvertTo-CanonicalSharePointSiteUrl $Url
+    if (-not $key) {
         throw 'SiteUrl must be one complete HTTPS SharePoint or OneDrive URL.'
     }
-    $site = Get-LiveSharePointSite -Url $Url.TrimEnd('/')
+    $site = Get-LiveSharePointSite -Url $Url.TrimEnd('/') -NoCacheUpdate
+    if ((ConvertTo-CanonicalSharePointSiteUrl (Get-SafeProperty $site 'Url')) -ne $key) { throw 'The exact site was not returned.' }
     return New-SharePointSiteTarget -Site $site -SearchText $Url
 }
 function Invoke-BulkSharePointAdminChanges {
@@ -1676,7 +2475,7 @@ function Invoke-BulkSharePointAdminChanges {
         try {
             if ($action -notmatch '^(?i:Add|Remove)$') { throw "Action must be Add or Remove." }
             $plan.Action = (Get-Culture).TextInfo.ToTitleCase($action.ToLowerInvariant())
-            if (-not $upn -or $upn -notmatch '@') { throw 'UserPrincipalName must be a complete user principal name.' }
+            if ($upn -notmatch '^[^@\s|,]+@[^@\s|,]+\.[^@\s|,]+$') { throw 'UserPrincipalName must be a complete user principal name.' }
             $key = ($siteUrl + '|' + $upn).ToLowerInvariant()
             if ($keys.ContainsKey($key)) {
                 throw ("Duplicate or contradictory instruction for the same site and user; first seen on row {0}." -f $keys[$key])
@@ -1741,34 +2540,44 @@ function Invoke-BulkSharePointAdminChanges {
     if (-not (Confirm-Action -Prompt ("Apply {0} SharePoint site-administrator change(s)?" -f $ready.Count) -Default No)) {
         return
     }
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
 
     $results = New-Object System.Collections.ArrayList
-    foreach ($plan in @($plans)) {
-        $status = if ($plan.Status -eq 'NoChange') { 'NoChange' } else { 'Success' }
-        $message = $plan.Message
-        if ($plan.Status -eq 'Ready') {
-            try {
+    $retry = New-Object System.Collections.Generic.List[object]
+    foreach ($plan in $plans) {
+        $enabled = $plan.Action -eq 'Add'
+        $requested = if ($enabled) { 'Enabled' } else { 'Disabled' }
+        $previous = if ($plan.CurrentState -eq 'Administrator') { 'Enabled' } else { 'Disabled' }
+        try {
+            if ($plan.Status -eq 'Ready') {
                 $outcome = Set-SharePointSiteAdministratorSafe -Target $plan.SiteTarget -User $plan.UserTarget `
-                    -Enabled ($plan.Action -eq 'Add') -SkipConfirmation
-                $status = $outcome
-                $message = 'Completed and verified.'
+                    -Enabled $enabled -SkipConfirmation -DeferAudit
             }
-            catch {
-                $status = 'Failed'
-                $message = Get-ExceptionText $_
+            else {
+                $observed = if (Test-SharePointSiteAdministrator $plan.SiteTarget $plan.UserTarget.Identity) { 'Enabled' } else { 'Disabled' }
+                $outcome = if ($observed -eq $requested) { New-SharePointChangeOutcome $previous $requested $observed $null 'NoChange' }
+                    else { New-SharePointChangeOutcome $previous $requested $observed $null 'NotAttempted' 'The no-change row drifted; run a new preview.' }
             }
         }
-        [void]$results.Add([pscustomobject][ordered]@{
+        catch { $outcome = New-SharePointChangeOutcome $previous $requested $null $false 'Failed' (Get-ExceptionText $_) }
+        Add-ToolkitBatchStep -Batch $batch -RowNumber $plan.RowNumber -Operation 'SharePointSiteAdmins' -Step 'SiteAdministrator' `
+            -Target $plan.SiteTarget -Subject $plan.UserTarget -Outcome $outcome -AuditAction 'SetSharePointSiteAdministrator'
+        $row = [pscustomobject][ordered]@{
             RowNumber = $plan.RowNumber; SiteUrl = $plan.SiteUrl; UserPrincipalName = $plan.UserPrincipalName
-            Action = $plan.Action; Status = $status; Message = $message
-        })
+            Action = $plan.Action; Status = $outcome.Result; Message = Protect-EvidenceError $outcome.Reason
+            Verified = $outcome.Verified; CorrelationId = $outcome.CorrelationId; BatchId = $batch.Id
+        }
+        [void]$results.Add($row)
+        if ($outcome.RetryEligible -and $outcome.WriteAccepted -eq $false) { $retry.Add($row) }
     }
+    Export-ToolkitBatch $batch
     $resultPath = Export-BulkSharePointRows -Rows @($results) -Prefix 'BulkSharePointSiteAdmins-Results'
-    $failed = @($results | Where-Object { $_.Status -eq 'Failed' })
-    if ($failed.Count -gt 0) {
-        $retryPath = Export-BulkSharePointRows -Rows @($failed | Select-Object SiteUrl, UserPrincipalName, Action) -Prefix 'BulkSharePointSiteAdmins-Retry'
-        Write-Warning ("{0} change(s) failed. Retry CSV: {1}" -f $failed.Count, $retryPath)
+    if ($retry.Count -gt 0) {
+        $retryPath = Export-BulkSharePointRows -Rows @($retry | Select-Object SiteUrl, UserPrincipalName, Action) -Prefix 'BulkSharePointSiteAdmins-Retry'
+        Write-Warning ("{0} definitively rejected change(s) may go through a new preflight. Retry CSV: {1}" -f $retry.Count, $retryPath)
     }
+    $results | Group-Object Status | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk SharePoint administrator processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkSharePointStorageQuotaChanges {
@@ -1790,7 +2599,7 @@ function Invoke-BulkSharePointStorageQuotaChanges {
         $plan = [pscustomobject][ordered]@{
             RowNumber = $index + 2; SiteUrl = $siteUrl; SiteTitle = ''; StorageQuotaGB = $quotaText
             WarningPercent = $warningText; CurrentUsageGB = ''; CurrentQuotaGB = ''; PlannedChange = ''
-            Status = 'Ready'; Message = ''; SiteTarget = $null; QuotaMB = [int64]0; WarningValue = 0
+            Status = 'Ready'; Message = ''; SiteTarget = $null; QuotaMB = [int64]0; WarningValue = 0; PreviousState = $null
         }
         try {
             $key = $siteUrl.ToLowerInvariant()
@@ -1804,25 +2613,28 @@ function Invoke-BulkSharePointStorageQuotaChanges {
                 throw 'WarningPercent must be an integer from 1 through 99.'
             }
             $target = Resolve-BulkSharePointSiteTarget -Url $siteUrl
-            $site = Get-LiveSharePointSite -Url $target.Identity
+            $site = $target.Raw
             $modeInfo = Get-SharePointStorageQuotaMode -Site $site
             if ($modeInfo.Mode -match '^(?i:Automatic)$') {
                 throw 'This site reports automatic storage management. Per-site quota changes are blocked.'
             }
-            $used = [int64](Get-SafeProperty $site 'StorageUsageCurrent' 0)
+            $usedText = Get-SafeProperty $site 'StorageUsageCurrent'
+            if ($null -eq $usedText) { throw 'Current storage usage is unavailable.' }
+            $used = [int64]$usedText
             if ($quotaMB -le $used) {
                 throw ("Requested quota must exceed current usage of {0:N2} GB." -f ($used / 1024))
             }
             $warningMB = [int64][math]::Floor($quotaMB * ($warning / 100))
-            $currentQuota = [int64](Get-SafeProperty $site 'StorageQuota' 0)
-            $currentWarning = [int64](Get-SafeProperty $site 'StorageQuotaWarningLevel' 0)
+            $plan.PreviousState = Get-SharePointQuotaState $site
+            $currentPair = $plan.PreviousState -split '\|'
+            $currentQuota = [int64]$currentPair[0]
+            $currentWarning = [int64]$currentPair[1]
             $plan.SiteTitle = $target.DisplayName
             $plan.SiteTarget = $target
             $plan.QuotaMB = $quotaMB
             $plan.WarningValue = $warning
             $plan.CurrentUsageGB = [math]::Round($used / 1024, 2)
             $plan.CurrentQuotaGB = [math]::Round($currentQuota / 1024, 2)
-            $plan.StorageQuotaGB = [math]::Round($quotaMB / 1024, 2)
             $plan.WarningPercent = $warning
             if ($currentQuota -eq $quotaMB -and $currentWarning -eq $warningMB) {
                 $plan.Status = 'NoChange'
@@ -1859,34 +2671,42 @@ function Invoke-BulkSharePointStorageQuotaChanges {
     if (-not (Confirm-Action -Prompt ("Apply {0} SharePoint storage quota change(s)?" -f $ready.Count) -Default No)) {
         return
     }
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
 
     $results = New-Object System.Collections.ArrayList
-    foreach ($plan in @($plans)) {
-        $status = if ($plan.Status -eq 'NoChange') { 'NoChange' } else { 'Success' }
-        $message = $plan.Message
-        if ($plan.Status -eq 'Ready') {
-            try {
+    $retry = New-Object System.Collections.Generic.List[object]
+    foreach ($plan in $plans) {
+        $requested = '{0}|{1}' -f $plan.QuotaMB, [int64][math]::Floor($plan.QuotaMB * ($plan.WarningValue / 100))
+        try {
+            if ($plan.Status -eq 'Ready') {
                 $outcome = Set-SharePointStorageQuotaSafe -Target $plan.SiteTarget -QuotaMB $plan.QuotaMB `
-                    -WarningPercent $plan.WarningValue -SkipConfirmation
-                $status = $outcome
-                $message = 'Completed and verified.'
+                    -WarningPercent $plan.WarningValue -SkipConfirmation -DeferAudit
             }
-            catch {
-                $status = 'Failed'
-                $message = Get-ExceptionText $_
+            else {
+                $observed = Get-SharePointQuotaState (Get-LiveSharePointSite -Url $plan.SiteTarget.Identity -NoCacheUpdate)
+                $outcome = if ($observed -eq $requested) { New-SharePointChangeOutcome $plan.PreviousState $requested $observed $null 'NoChange' }
+                    else { New-SharePointChangeOutcome $plan.PreviousState $requested $observed $null 'NotAttempted' 'The no-change row drifted; run a new preview.' }
             }
         }
-        [void]$results.Add([pscustomobject][ordered]@{
+        catch { $outcome = New-SharePointChangeOutcome $plan.PreviousState $requested $null $false 'Failed' (Get-ExceptionText $_) }
+        Add-ToolkitBatchStep -Batch $batch -RowNumber $plan.RowNumber -Operation 'SharePointStorageQuota' -Step 'StorageQuotaMB' `
+            -Target $plan.SiteTarget -Outcome $outcome -AuditAction 'SetSharePointStorageQuota'
+        $row = [pscustomobject][ordered]@{
             RowNumber = $plan.RowNumber; SiteUrl = $plan.SiteUrl; StorageQuotaGB = $plan.StorageQuotaGB
-            WarningPercent = $plan.WarningPercent; Status = $status; Message = $message
-        })
+            WarningPercent = $plan.WarningPercent; Status = $outcome.Result; Message = Protect-EvidenceError $outcome.Reason
+            Verified = $outcome.Verified; CorrelationId = $outcome.CorrelationId; BatchId = $batch.Id
+        }
+        [void]$results.Add($row)
+        if ($outcome.RetryEligible -and $outcome.WriteAccepted -eq $false) { $retry.Add($row) }
     }
+    Export-ToolkitBatch $batch
     $resultPath = Export-BulkSharePointRows -Rows @($results) -Prefix 'BulkSharePointStorageQuota-Results'
-    $failed = @($results | Where-Object { $_.Status -eq 'Failed' })
-    if ($failed.Count -gt 0) {
-        $retryPath = Export-BulkSharePointRows -Rows @($failed | Select-Object SiteUrl, StorageQuotaGB, WarningPercent) -Prefix 'BulkSharePointStorageQuota-Retry'
-        Write-Warning ("{0} change(s) failed. Retry CSV: {1}" -f $failed.Count, $retryPath)
+    if ($retry.Count -gt 0) {
+        $retryPath = Export-BulkSharePointRows -Rows @($retry | Select-Object SiteUrl, StorageQuotaGB, WarningPercent) -Prefix 'BulkSharePointStorageQuota-Retry'
+        Write-Warning ("{0} definitively rejected change(s) may go through a new preflight. Retry CSV: {1}" -f $retry.Count, $retryPath)
     }
+    $results | Group-Object Status | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk SharePoint storage processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkSharePointOperationsMenu {
@@ -1895,13 +2715,15 @@ function Invoke-BulkSharePointOperationsMenu {
         Write-Host 'Bulk SharePoint CSV operations' -ForegroundColor Cyan
         Write-Host '[1] Import site-administrator changes from CSV'
         Write-Host '[2] Import site storage quota changes from CSV'
+        Write-Host '[3] Recheck previous batch (read-only)'
         Show-ToolkitNavigationOptions -Service SharePoint -BackLabel 'SharePoint Online administration'
         switch ((Read-Host 'Selection').Trim()) {
             '1' { Invoke-BulkSharePointAdminChanges }
             '2' { Invoke-BulkSharePointStorageQuotaChanges }
+            '3' { Invoke-ToolkitBatchRecheckMenu }
             '0' { return }
             '00' { Invoke-ToolkitNavigation -Destination SharePointHome }
-            default { Write-Warning 'Enter 0, 1, or 2.' }
+            default { Write-Warning 'Enter 0, 1, 2, or 3.' }
         }
     }
 }
@@ -1966,7 +2788,7 @@ function Invoke-SharePointAdministrationMenu {
         Write-Warning ("SharePoint Online administration is unavailable. {0}" -f $script:SharePointStartupError)
         return
     }
-    if (-not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) { return }
+    if (-not $QuickLookup -and -not $script:SharePointSiteCache -and -not (Initialize-SharePointSiteDirectory)) { return }
 
     while ($true) {
         Write-Host ''
@@ -2065,7 +2887,8 @@ function Start-M365SharePointAdmin {
     Write-Host 'Preparing SharePoint Online administration...' -ForegroundColor Cyan
     if (-not (Initialize-SharePointModule)) { return }
     if (-not (Connect-SharePointService)) { throw $script:SharePointStartupError }
-    if (-not (Initialize-StandaloneSharePointSiteDirectory)) { return }
+    if ($QuickLookup -and -not $RefreshCache) { Write-Host 'Quick lookup: SharePoint and OneDrive site directory deferred until needed.' }
+    elseif (-not (Initialize-StandaloneSharePointSiteDirectory)) { return }
     Invoke-SharePointAdministrationMenu
     Write-Host ''
     Write-Host ("SharePoint Online session finished. Audit log: {0}" -f $script:AuditPath) -ForegroundColor Green

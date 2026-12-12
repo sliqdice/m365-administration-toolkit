@@ -16,7 +16,8 @@ param(
     [string]$ProfilePath = '',
     [switch]$Fresh,
     [switch]$RefreshCache,
-    [switch]$BulkPreviewOnly
+    [switch]$BulkPreviewOnly,
+    [switch]$QuickLookup
 )
 
 Set-StrictMode -Version 2.0
@@ -47,7 +48,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $resolvedScriptRoot 'Output'
 }
 
-$script:ToolVersion = '1.3.0'
+$script:ToolVersion = '1.4.0'
 $script:Administrator = 'Unknown'
 $script:ConnectionContext = ''
 $script:AuditDirectory = Join-Path $OutputRoot 'Audit'
@@ -387,10 +388,10 @@ function Write-AuditRecord {
         Verified             = $Verified
         CorrelationId        = $CorrelationId
         Details             = $Details
-        ErrorMessage         = $ErrorMessage
+        ErrorMessage         = Protect-EvidenceError $ErrorMessage
     }
 
-    $record | Export-Csv -Path $script:AuditPath -NoTypeInformation -Append -Encoding UTF8
+    $record | Export-Csv -LiteralPath $script:AuditPath -NoTypeInformation -Append -Encoding UTF8 -ErrorAction Stop
 }
 function Initialize-ExchangeModule {
     $state = Get-ToolkitSessionState
@@ -455,6 +456,7 @@ function Initialize-ExchangeModule {
 }
 function Connect-ExchangeService {
 
+    $script:ExchangeTenantId = ''
     $exchangeConnected = $false
     $connection = $null
     try {
@@ -579,7 +581,7 @@ function Connect-ExchangeService {
     Write-Host $script:ConnectionContext -ForegroundColor Green
 }
 function ConvertTo-TargetFromExchangeRecipient {
-    param([Parameter(Mandatory = $true)]$Recipient)
+    param([Parameter(Mandatory = $true)]$Recipient, [hashtable]$GroupAuthorityCache, [switch]$ReadOnly)
 
     $recipientType = [string](Get-SafeProperty -InputObject $Recipient -Name 'RecipientTypeDetails')
     $supportedTypes = @(
@@ -630,12 +632,10 @@ function ConvertTo-TargetFromExchangeRecipient {
         Raw                = $Recipient
     }
 
-    if ($supported -and $recipientType -in @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup')) {
+    if (-not $ReadOnly -and $supported -and $recipientType -in @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup')) {
         try {
-            $distributionGroup = Invoke-ReadWithRetry -Operation 'Check Exchange group source of authority' -ScriptBlock {
-                Get-DistributionGroup -Identity $identity -ErrorAction Stop
-            }
-            if ((Get-SafeProperty -InputObject $distributionGroup -Name 'IsDirSynced' -DefaultValue $false) -eq $true) {
+            $distributionGroup = Get-ExchangeGroupAuthority -Target $target -Cache $GroupAuthorityCache
+            if (Test-BooleanTrue (Get-SafeProperty $distributionGroup 'IsDirSynced')) {
                 $target.Supported = $false
                 $target.ReadOnlyReason = 'This group is synchronized from on-premises Active Directory and must be changed at its source.'
             }
@@ -648,6 +648,37 @@ function ConvertTo-TargetFromExchangeRecipient {
     }
 
     return $target
+}
+function Get-ExchangeGroupAuthority {
+    param($Target, [hashtable]$Cache)
+    $key = Get-BulkRecipientKey $Target
+    if ($null -eq $Cache -or -not $Cache.ContainsKey($key)) {
+        try {
+            $groups = @(Invoke-ReadWithRetry -Operation 'Check Exchange group source of authority' -ScriptBlock {
+                Get-DistributionGroup -Identity $Target.Identity -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+            if ($groups.Count -ne 1 -or $null -eq (Get-SafeProperty $groups[0] 'IsDirSynced')) {
+                throw 'The live group source of authority could not be determined.'
+            }
+            $liveId = ConvertTo-PlainString (Get-SafeProperty $groups[0] 'ExternalDirectoryObjectId')
+            if ($Target.ObjectId -and $liveId -and $Target.ObjectId -ine $liveId) { throw 'The selected group identity has changed.' }
+            $entry = @{ Group = $groups[0]; Error = $null }
+        }
+        catch {
+            if (Test-ToolkitNavigationException $_) { throw }
+            $entry = @{ Group = $null; Error = $_ }
+        }
+        if ($null -ne $Cache) { $Cache[$key] = $entry }
+    }
+    else { $entry = $Cache[$key] }
+    if ($entry.Error) { throw $entry.Error }
+    return $entry.Group
+}
+function Assert-ExchangeGroupWritable {
+    param($Target)
+    if (Test-BooleanTrue (Get-SafeProperty (Get-ExchangeGroupAuthority $Target) 'IsDirSynced')) {
+        throw 'This group is synchronized from on-premises and must be changed at its source.'
+    }
 }
 function Get-ExchangeRecipientSearchKey {
     param([Parameter(Mandatory = $true)]$Recipient)
@@ -711,9 +742,9 @@ function Get-ExchangeRecipientDirectoryExactMatches {
     return @($script:ExchangeRecipientExactIndex[$key])
 }
 function Get-ExactExchangeRecipient {
-    param([Parameter(Mandatory = $true)][string]$Identity)
+    param([Parameter(Mandatory = $true)][string]$Identity, [switch]$Live, [switch]$ThrowIfAmbiguous)
 
-    $cachedMatches = @(Get-ExchangeRecipientDirectoryExactMatches -SearchText $Identity)
+    $cachedMatches = @(if (-not $Live) { Get-ExchangeRecipientDirectoryExactMatches -SearchText $Identity })
     if ($cachedMatches.Count -eq 1) {
         return $cachedMatches[0]
     }
@@ -721,14 +752,15 @@ function Get-ExactExchangeRecipient {
         return $null
     }
 
+    if ([string]::IsNullOrWhiteSpace($Identity)) { return $null }
     $results = @()
     try {
         $results = @(Invoke-ReadWithRetry -Operation 'Resolve exact Exchange recipient' -ScriptBlock {
-            @(Get-EXORecipient -Identity $Identity -Properties $script:ExchangeRecipientSearchProperties -ErrorAction Stop)
-        })
+            Get-EXORecipient -Identity $Identity -Properties $script:ExchangeRecipientSearchProperties -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
     }
     catch {
-        if ((Test-NotFoundError -ErrorRecord $_) -or (Test-AmbiguousIdentityError -ErrorRecord $_)) {
+        if ((Test-NotFoundError -ErrorRecord $_) -or (-not $ThrowIfAmbiguous -and (Test-AmbiguousIdentityError -ErrorRecord $_))) {
             return $null
         }
         throw
@@ -737,6 +769,7 @@ function Get-ExactExchangeRecipient {
     # Get-EXORecipient can behave like an unfiltered query for some non-unique
     # or unresolved Identity values. Never treat a collection as one recipient.
     if ($results.Count -ne 1) {
+        if ($ThrowIfAmbiguous -and $results.Count -gt 1) { throw 'The exact lookup returned multiple recipients; review the identity.' }
         return $null
     }
 
@@ -798,6 +831,7 @@ function Clear-ExchangeRecipientDirectoryCache {
     Remove-Variable -Name $script:ExchangeRecipientCacheVariableName -Scope Global -Force -ErrorAction SilentlyContinue
 }
 function Get-PersistentExchangeRecipientDirectoryCache {
+    if ($Fresh -or $RefreshCache -or -not (Test-ToolkitGuid $script:ExchangeTenantId) -or $script:Administrator -eq 'Unknown') { return $null }
     $cacheVariable = Get-Variable -Name $script:ExchangeRecipientCacheVariableName -Scope Global -ErrorAction SilentlyContinue
     if ($null -eq $cacheVariable) {
         return $null
@@ -908,8 +942,11 @@ function New-ExchangeRecipientDirectoryCacheSnapshot {
     Write-Host 'Preparing recipient search...' -ForegroundColor Cyan
     Write-Host 'Loading all mail-enabled Exchange recipients into memory. This makes name, alias, and email searches faster and more accurate.' -ForegroundColor Gray
     $recipients = @(Invoke-ReadWithRetry -Operation 'Load searchable Exchange recipient directory' -ScriptBlock {
-        @(Get-EXORecipient -ResultSize Unlimited -Properties $script:ExchangeRecipientSearchProperties -ErrorAction Stop)
-    })
+        Get-EXORecipient -ResultSize Unlimited -Properties $script:ExchangeRecipientSearchProperties -ErrorAction Stop
+    } | Where-Object { $null -ne $_ })
+    if (@($recipients | Where-Object { -not (Get-SafeProperty $_ 'RecipientTypeDetails') }).Count) {
+        throw 'The directory returned an incomplete recipient projection. No cache was saved.'
+    }
 
     $snapshot = [pscustomobject]@{
         SchemaVersion     = $script:ExchangeRecipientCacheSchemaVersion
@@ -934,7 +971,11 @@ function Reload-ExchangeRecipientDirectory {
 }
 function Get-ExchangeRecipientDirectory {
     if ($null -eq $script:ExchangeRecipientDirectoryCache) {
-        Reload-ExchangeRecipientDirectory | Out-Null
+        if ($QuickLookup) {
+            if (-not (Confirm-Action -Prompt 'This action needs the Exchange recipient directory. Load it now?' -Default No) -or
+                -not (Initialize-StandaloneExchangeDirectory)) { throw 'Directory search cancelled; exact SMTP and GUID lookup are still available.' }
+        }
+        else { Reload-ExchangeRecipientDirectory | Out-Null }
     }
 
     return @($script:ExchangeRecipientDirectoryCache)
@@ -1122,7 +1163,7 @@ function Resolve-ExchangeRecipientSearch {
     $isGuid = $search -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     $exactRecipient = $null
     if ($search.Contains('@') -or $isGuid) {
-        $exactRecipient = Get-ExactExchangeRecipient -Identity $search
+        $exactRecipient = Get-ExactExchangeRecipient -Identity $search -Live:$QuickLookup
     }
 
     if ($exactRecipient) {
@@ -1133,6 +1174,10 @@ function Resolve-ExchangeRecipientSearch {
         return $exactRecipient
     }
 
+    if ($QuickLookup -and ($search.Contains('@') -or $isGuid)) {
+        Write-Warning 'No unique exact Exchange recipient was returned. Enter a name or alias to explicitly search the directory.'
+        return $null
+    }
     $directory = @(Get-ExchangeRecipientDirectory)
     $directoryExactMatches = @(Get-ExchangeRecipientDirectoryExactMatches -SearchText $search)
     if ($directoryExactMatches.Count -eq 1) {
@@ -1407,6 +1452,7 @@ function Get-ExchangeGroupMembers {
     }
 
     $rows = @($members | ForEach-Object {
+        if ($null -eq $_) { return }
         [pscustomobject]@{
             DisplayName          = ConvertTo-PlainString (Get-SafeProperty $_ 'DisplayName')
             Identity             = ConvertTo-PlainString (Get-SafeProperty $_ 'PrimarySmtpAddress')
@@ -1425,20 +1471,29 @@ function Get-ExchangeGroupMembers {
     return @($rows | Sort-Object DisplayName, Identity)
 }
 function Get-ExchangeGroupOwners {
-    param([Parameter(Mandatory = $true)]$Target)
+    param([Parameter(Mandatory = $true)]$Target, [switch]$LivePrincipals, [hashtable]$LiveCache = @{})
 
-    $group = Invoke-ReadWithRetry -Operation 'Read Exchange group owners' -ScriptBlock {
+    $groups = @(Invoke-ReadWithRetry -Operation 'Read Exchange group owners' -ScriptBlock {
         Get-DistributionGroup -Identity $Target.Identity -ErrorAction Stop
+    } | Where-Object { $null -ne $_ })
+    if ($groups.Count -ne 1 -or -not $groups[0].PSObject.Properties['ManagedBy']) {
+        throw 'The group did not expose a usable owner collection.'
     }
+    $group = $groups[0]
 
     $owners = @()
-    foreach ($ownerEntry in @(Get-SafeProperty -InputObject $group -Name 'ManagedBy' -DefaultValue @())) {
-        $principal = Resolve-PrincipalSummary -Identity $ownerEntry
+    foreach ($ownerEntry in @($group.ManagedBy | Where-Object { $null -ne $_ })) {
+        $principal = if ($LivePrincipals) {
+            $reference = ConvertTo-PlainString (Get-SafeProperty $ownerEntry 'DistinguishedName')
+            if (-not $reference) { $reference = ConvertTo-PlainString $ownerEntry }
+            (Resolve-ExchangeBatchIdentity $reference '' $LiveCache).Target
+        }
+        else { Resolve-PrincipalSummary -Identity $ownerEntry }
         $owners += [pscustomobject]@{
             DisplayName          = $principal.DisplayName
             Identity             = $principal.Identity
             ObjectId             = $principal.ObjectId
-            RecipientTypeDetails = $principal.RecipientTypeDetails
+            RecipientTypeDetails = if ($LivePrincipals) { $principal.Type } else { $principal.RecipientTypeDetails }
             AssignmentType       = 'Owner'
             FullAccess           = $null
             SendAs               = $null
@@ -1640,7 +1695,8 @@ function Get-CalendarPermissionPrincipalIdentity {
 function Get-CalendarPermissionEntries {
     param(
         [Parameter(Mandatory = $true)]$Target,
-        $CalendarFolder
+        $CalendarFolder,
+        [switch]$IncludeDefaultPrincipals
     )
 
     if (-not $CalendarFolder) {
@@ -1653,13 +1709,15 @@ function Get-CalendarPermissionEntries {
 
     $results = @()
     foreach ($entry in $permissionEntries) {
+        if ($null -eq $entry) { continue }
         $principalIdentity = Get-CalendarPermissionPrincipalIdentity -PermissionEntry $entry
         $userType = ConvertTo-PlainString (Get-SafeProperty -InputObject (Get-SafeProperty -InputObject $entry -Name 'User') -Name 'UserType')
-        if ($principalIdentity -match '^(?i:Default|Anonymous)$' -or $userType -match '^(?i:Default|Anonymous)$') {
-            continue
+        $isDefault = $principalIdentity -match '^(?i:Default|Anonymous)$' -or $userType -match '^(?i:Default|Anonymous)$'
+        if ($isDefault -and -not $IncludeDefaultPrincipals) { continue }
+        $principal = if ($isDefault) {
+            [pscustomobject]@{ Key = $principalIdentity; DisplayName = $principalIdentity; Identity = $principalIdentity; ObjectId = ''; RecipientTypeDetails = 'CalendarDefault' }
         }
-
-        $principal = Resolve-PrincipalSummary -Identity $principalIdentity
+        else { Resolve-PrincipalSummary -Identity $principalIdentity }
         $accessRights = ConvertTo-StringList (Get-SafeProperty -InputObject $entry -Name 'AccessRights' -DefaultValue @())
         $sharingFlags = ConvertTo-StringList (Get-SafeProperty -InputObject $entry -Name 'SharingPermissionFlags' -DefaultValue @())
         if (-not $sharingFlags) {
@@ -1772,9 +1830,8 @@ function Test-AssignmentState {
         $assignments = @(Get-TargetAssignments -Target $Target)
     }
     foreach ($assignment in $assignments) {
-        $objectIdMatches = $Subject.ObjectId -and $assignment.ObjectId -and ($Subject.ObjectId -eq $assignment.ObjectId)
-        $identityMatches = $Subject.Identity -and $assignment.Identity -and ($Subject.Identity -eq $assignment.Identity)
-        if ($objectIdMatches -or $identityMatches) {
+        if ($null -eq $assignment) { continue }
+        if (Test-ExchangeRecipientMatch -Left $Subject -Right $assignment) {
             switch ($Permission) {
                 'FullAccess' { return ($assignment.FullAccess -eq $true) }
                 'SendAs' { return ($assignment.SendAs -eq $true) }
@@ -1786,6 +1843,45 @@ function Test-AssignmentState {
 
     return $false
 }
+function New-ExchangeChangeOutcome {
+    param([string]$Step, $Previous, $Requested, $Observed, $WriteAccepted, [string]$Result, [string]$Reason = '')
+    return [pscustomobject][ordered]@{
+        Step = $Step; Previous = $Previous; Requested = $Requested; Observed = $Observed; WriteAccepted = $WriteAccepted
+        Verified = $Result -in @('NoChange','Success','SuccessAfterVerification'); Result = $Result
+        Reason = $Reason; CorrelationId = [guid]::NewGuid().ToString(); ObservedAtUtc = [datetime]::UtcNow
+    }
+}
+function Publish-ExchangeChangeOutcome {
+    param($Target,$Subject,[string]$Action,$Outcome,[string]$Details,[switch]$DeferAudit)
+    if ($Outcome.Verified) { Write-Host ("{0}: {1} ({2} observed)." -f $Outcome.Step,$Outcome.Result,$Outcome.Observed) -ForegroundColor Green }
+    else { Write-Warning ("{0}: {1}: {2}" -f $Outcome.Step,$Outcome.Result,$Outcome.Reason) }
+    if (-not $DeferAudit) {
+        try {
+            Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Outcome.Step -PreviousState $Outcome.Previous `
+                -RequestedState $Outcome.Requested -Result $Outcome.Result -Verified $Outcome.Verified -CorrelationId $Outcome.CorrelationId `
+                -Details $Details -ErrorMessage (Protect-EvidenceError $Outcome.Reason)
+        }
+        catch { Write-Warning ('Audit append failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+    }
+    return $Outcome
+}
+function Test-ExchangeWriteRejection {
+    param([string]$Reason)
+    return ($Reason -match '(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?\s+|status(?: code)?\s*[:=]?\s*|^\s*)(400|401|403|404|409|429)\b|access (?:is )?denied|unauthorized|invalid (?:parameter|argument)|too many requests|rejected')
+}
+function Get-ExchangeChangeAggregate {
+    param([AllowEmptyCollection()][object[]]$Steps)
+    $verified = @($Steps | Where-Object Verified -eq $true).Count
+    $results = @($Steps | ForEach-Object { $_.Result })
+    $status = if (-not $Steps.Count) { 'NotAttempted' }
+        elseif ($verified -eq $Steps.Count) { if (@($results | Where-Object { $_ -ne 'NoChange' }).Count) { 'Success' } else { 'NoChange' } }
+        elseif ('Failed' -in $results) { if ($verified) { 'Partial' } else { 'Failed' } }
+        elseif ('VerificationFailed' -in $results) { 'VerificationFailed' }
+        elseif ('PendingPropagation' -in $results) { 'PendingPropagation' }
+        elseif ('Cancelled' -in $results) { 'Cancelled' }
+        else { 'NotAttempted' }
+    return [pscustomobject]@{ Result = $status; Verified = $Steps.Count -gt 0 -and $verified -eq $Steps.Count }
+}
 function Invoke-VerifiedChange {
     param(
         [Parameter(Mandatory = $true)]$Target,
@@ -1794,122 +1890,87 @@ function Invoke-VerifiedChange {
         [Parameter(Mandatory = $true)][string]$Permission,
         [Parameter(Mandatory = $true)][bool]$DesiredPresent,
         [Parameter(Mandatory = $true)][scriptblock]$ChangeScript,
-        [string]$Details = ''
+        [string]$Details = '',
+        [switch]$DeferAudit
     )
 
-    $correlationId = [guid]::NewGuid().ToString()
     $desiredState = if ($DesiredPresent) { 'Present' } else { 'Absent' }
+    $read = { if (Test-AssignmentState -Target $Target -Subject $Subject -Permission $Permission) { 'Present' } else { 'Absent' } }
+    $previousState = $null
+    $observed = $null
+    $accepted = $null
+    $status = 'Failed'
+    $reason = ''
     try {
-        $previousState = if (Test-AssignmentState -Target $Target -Subject $Subject -Permission $Permission) { 'Present' } else { 'Absent' }
+        $previousState = & $read
+        $observed = $previousState
     }
     catch {
-        $message = Get-ExceptionText -ErrorRecord $_
-        Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState 'Unknown' -RequestedState $desiredState -Result 'PreCheckFailed' -Verified $false -CorrelationId $correlationId -Details $Details -ErrorMessage $message
-        throw
+        $accepted = $false
+        $reason = 'Pre-write state unavailable: ' + (Get-ExceptionText $_)
     }
 
-    if (($previousState -eq 'Present') -eq $DesiredPresent) {
-        Write-Host ("No change required: {0} is already {1}." -f $Permission, $desiredState.ToLowerInvariant()) -ForegroundColor Yellow
-        Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'NoChange' -Verified $true -CorrelationId $correlationId -Details $Details
-        return 'NoChange'
-    }
-
-    $lastError = $null
-    for ($attempt = 1; $attempt -le $script:WriteAttemptCount; $attempt++) {
-        # Re-check before every write attempt. A previous unclear response might
-        # already have completed the requested change.
-        if ($attempt -gt 1) {
-            $currentState = Test-AssignmentState -Target $Target -Subject $Subject -Permission $Permission
-            if ($currentState -eq $DesiredPresent) {
-                Write-Host 'The requested state was confirmed before retrying; no duplicate write was sent.' -ForegroundColor Green
-                Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'SuccessAfterVerification' -Verified $true -CorrelationId $correlationId -Details $Details
-                return 'SuccessAfterVerification'
+    if ($previousState -eq $desiredState) { $status = 'NoChange' }
+    elseif ($null -ne $previousState) {
+        for ($attempt = 1; $attempt -le $script:WriteAttemptCount; $attempt++) {
+            if ($attempt -gt 1) {
+                try {
+                    $observed = & $read
+                    if ($observed -eq $desiredState) { $status = 'SuccessAfterVerification'; $accepted = $null; break }
+                }
+                catch { $reason += '; pre-retry read failed: ' + (Get-ExceptionText $_); break }
             }
-        }
-
-        $writeHadTransientError = $false
-        try {
-            & $ChangeScript | Out-Null
-            $lastError = $null
-        }
-        catch {
-            $writeError = $_
-            $lastError = $writeError
-            $writeHadTransientError = Test-TransientError -ErrorRecord $writeError
-            if (-not $writeHadTransientError) {
-                # A duplicate/stale-state response can be permanent even when the
-                # requested state is already correct. Verify once before failing.
+            try { & $ChangeScript | Out-Null; $accepted = $true }
+            catch {
+                $writeError = $_
+                $reason = Get-ExceptionText $writeError
+                $rejected = Test-ExchangeWriteRejection $reason
+                $accepted = if ($rejected) { $false }
+                $status = if ($rejected) { 'Failed' } else { 'VerificationFailed' }
                 Start-Sleep -Seconds 2
                 try {
-                    $currentState = Test-AssignmentState -Target $Target -Subject $Subject -Permission $Permission
-                    if ($currentState -eq $DesiredPresent) {
-                        Write-Host 'The write returned an error, but the requested state is present and verified.' -ForegroundColor Green
-                        Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'SuccessAfterVerification' -Verified $true -CorrelationId $correlationId -Details $Details
-                        return 'SuccessAfterVerification'
-                    }
+                    $observed = & $read
+                    if ($observed -eq $desiredState) { $status = 'SuccessAfterVerification'; $accepted = $null; break }
+                }
+                catch { $observed = $null; $reason += '; read after write error failed: ' + (Get-ExceptionText $_); break }
+                if (-not $rejected -or -not (Test-TransientError $writeError)) { break }
+                continue
+            }
+            foreach ($delay in @(2,4,8)) {
+                Start-Sleep -Seconds $delay
+                try {
+                    $observed = & $read
+                    if ($observed -eq $desiredState) { $status = 'Success'; $reason = ''; break }
+                    $status = 'PendingPropagation'
+                    $reason = 'Write accepted; the requested state was not observed within the verification window. Recheck only.'
                 }
                 catch {
-                    # Preserve the original write error as the primary failure.
+                    $observed = $null; $status = 'VerificationFailed'; $reason = 'Write accepted; read-back failed: ' + (Get-ExceptionText $_)
+                    if (-not (Test-TransientError $_)) { break }
                 }
-                $message = Get-ExceptionText -ErrorRecord $writeError
-                Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'Failed' -Verified $false -CorrelationId $correlationId -Details $Details -ErrorMessage $message
-                throw $writeError
             }
-        }
-
-        # Exchange permission writes can be accepted before the corresponding
-        # read endpoint exposes the new ACL. Allow a longer read-only
-        # propagation window instead of immediately submitting a duplicate.
-        $verificationDelays = if ($Permission -in @('FullAccess', 'SendAs', 'SendOnBehalf')) {
-            @(2, 4, 8, 12)
-        }
-        else {
-            @(2, 4, 8)
-        }
-        foreach ($delay in $verificationDelays) {
-            Start-Sleep -Seconds $delay
-            $currentState = Test-AssignmentState -Target $Target -Subject $Subject -Permission $Permission
-            if ($currentState -eq $DesiredPresent) {
-                Write-Host ("Change completed and verified: {0} is {1}." -f $Permission, $desiredState.ToLowerInvariant()) -ForegroundColor Green
-                Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'Success' -Verified $true -CorrelationId $correlationId -Details $Details
-                return 'Success'
-            }
-        }
-
-        if (-not $lastError) {
-            $pendingMessage = 'Exchange accepted the command, but the read endpoint has not exposed the final state yet. No duplicate write was sent.'
-            Write-Warning $pendingMessage
-            Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'PendingPropagation' -Verified $false -CorrelationId $correlationId -Details $Details -ErrorMessage $pendingMessage
-            return 'PendingPropagation'
-        }
-
-        if ($attempt -lt $script:WriteAttemptCount) {
-            $reason = if ($writeHadTransientError) { 'a transient service error' } else { 'the state could not yet be verified' }
-            Write-Warning ("Retrying safely after {0}; current state was checked first." -f $reason)
+            break
         }
     }
-
-    $errorText = 'The command completed without a permanent error, but the requested state could not be verified.'
-    if ($lastError) {
-        $errorText = Get-ExceptionText -ErrorRecord $lastError
-    }
-    Write-AuditRecord -Action $Action -Target $Target -Subject $Subject -Permission $Permission -PreviousState $previousState -RequestedState $desiredState -Result 'FailedVerification' -Verified $false -CorrelationId $correlationId -Details $Details -ErrorMessage $errorText
-    throw $errorText
+    $outcome = New-ExchangeChangeOutcome $Permission $previousState $desiredState $observed $accepted $status $reason
+    return (Publish-ExchangeChangeOutcome $Target $Subject $Action $outcome $Details -DeferAudit:$DeferAudit)
 }
 function Set-ExchangeGroupMemberSafe {
     param(
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)]$Subject,
-        [Parameter(Mandatory = $true)][bool]$Present
+        [Parameter(Mandatory = $true)][bool]$Present,
+        [switch]$DeferAudit
     )
 
+    Assert-ExchangeGroupWritable -Target $Target
     $action = if ($Present) { 'AddMember' } else { 'RemoveMember' }
     $requestedState = if ($Present) { 'Present' } else { 'Absent' }
     $isNestedGroup = Test-StaticMailEnabledGroupType -RecipientType $Subject.Type
 
     if (Test-ExchangeRecipientMatch -Left $Target -Right $Subject) {
         $message = 'A group cannot be added to or removed from itself as a member.'
-        Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -PreviousState 'Absent' -RequestedState $requestedState -Result 'Blocked' -Verified $true -Details $message
+        if (-not $DeferAudit) { Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -PreviousState 'Absent' -RequestedState $requestedState -Result 'Blocked' -Details $message }
         throw $message
     }
 
@@ -1924,13 +1985,13 @@ function Set-ExchangeGroupMemberSafe {
         }
         catch {
             $message = Get-ExceptionText -ErrorRecord $_
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -PreviousState 'Unknown' -RequestedState 'Present' -Result 'PreCheckFailed' -Verified $false -Details 'NestedGroup=True; CycleValidation=Failed' -ErrorMessage $message
+            if (-not $DeferAudit) { Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -RequestedState 'Present' -Result 'PreCheckFailed' -Details 'NestedGroup=True; CycleValidation=Failed' -ErrorMessage $message }
             throw
         }
 
         if ($wouldCreateCycle) {
             $message = ("Adding {0} to {1} would create a circular nested-group relationship." -f $Subject.Identity, $Target.Identity)
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -PreviousState 'Absent' -RequestedState 'Present' -Result 'Blocked' -Verified $true -Details $message
+            if (-not $DeferAudit) { Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission 'Member' -PreviousState 'Absent' -RequestedState 'Present' -Result 'Blocked' -Details $message }
             throw $message
         }
     }
@@ -1943,29 +2004,29 @@ function Set-ExchangeGroupMemberSafe {
     }
 
     $details = if ($isNestedGroup) { 'NestedGroup=True; MemberType=' + $Subject.Type } else { 'NestedGroup=False; MemberType=' + $Subject.Type }
-    Invoke-VerifiedChange -Target $Target -Subject $Subject -Action $action -Permission 'Member' -DesiredPresent $Present -ChangeScript $change -Details $details
+    Invoke-VerifiedChange -Target $Target -Subject $Subject -Action $action -Permission 'Member' -DesiredPresent $Present -ChangeScript $change -Details $details -DeferAudit:$DeferAudit
 }
 function Set-ExchangeGroupOwnerSafe {
     param(
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)]$Subject,
-        [Parameter(Mandatory = $true)][bool]$Present
+        [Parameter(Mandatory = $true)][bool]$Present,
+        [switch]$DeferAudit
     )
 
+    Assert-ExchangeGroupWritable -Target $Target
     if (-not $Present) {
         try {
             $currentOwners = @(Get-ExchangeGroupOwners -Target $Target)
         }
         catch {
             $message = Get-ExceptionText -ErrorRecord $_
-            Write-AuditRecord -Action 'RemoveOwner' -Target $Target -Subject $Subject -Permission 'Owner' -PreviousState 'Unknown' -RequestedState 'Absent' -Result 'PreCheckFailed' -Verified $false -ErrorMessage $message
+            if (-not $DeferAudit) { Write-AuditRecord -Action 'RemoveOwner' -Target $Target -Subject $Subject -Permission 'Owner' -RequestedState 'Absent' -Result 'PreCheckFailed' -ErrorMessage $message }
             throw
         }
         $subjectIsOwner = $false
         foreach ($owner in $currentOwners) {
-            $objectIdMatches = $Subject.ObjectId -and $owner.ObjectId -and ($Subject.ObjectId -eq $owner.ObjectId)
-            $identityMatches = $Subject.Identity -and $owner.Identity -and ($Subject.Identity -eq $owner.Identity)
-            if ($objectIdMatches -or $identityMatches) {
+            if (Test-ExchangeRecipientMatch $Subject $owner) {
                 $subjectIsOwner = $true
                 break
             }
@@ -1973,7 +2034,7 @@ function Set-ExchangeGroupOwnerSafe {
 
         if ($subjectIsOwner -and $currentOwners.Count -le 1) {
             $message = 'The final group owner cannot be removed. Add another owner first.'
-            Write-AuditRecord -Action 'RemoveOwner' -Target $Target -Subject $Subject -Permission 'Owner' -PreviousState 'Present' -RequestedState 'Absent' -Result 'Blocked' -Verified $true -Details $message
+            if (-not $DeferAudit) { Write-AuditRecord -Action 'RemoveOwner' -Target $Target -Subject $Subject -Permission 'Owner' -PreviousState 'Present' -RequestedState 'Absent' -Result 'Blocked' -Details $message }
             throw $message
         }
     }
@@ -1992,7 +2053,7 @@ function Set-ExchangeGroupOwnerSafe {
         }
     }
 
-    Invoke-VerifiedChange -Target $Target -Subject $Subject -Action $action -Permission 'Owner' -DesiredPresent $Present -ChangeScript $change
+    Invoke-VerifiedChange -Target $Target -Subject $Subject -Action $action -Permission 'Owner' -DesiredPresent $Present -ChangeScript $change -DeferAudit:$DeferAudit
 }
 function Get-MailboxPermissionSubjectIdentityKeys {
     param([Parameter(Mandatory = $true)]$Subject)
@@ -2075,7 +2136,8 @@ function Get-TargetedMailboxPermissionStates {
         [Parameter(Mandatory = $true)]$Subject,
         [Parameter(Mandatory = $true)]
         [ValidateSet('FullAccess', 'SendAs', 'SendOnBehalf')]
-        [string[]]$Permissions
+        [string[]]$Permissions,
+        [switch]$StrictRead
     )
 
     $states = @{}
@@ -2098,7 +2160,7 @@ function Get-TargetedMailboxPermissionStates {
                     }).Count -gt 0
                 }
                 catch {
-                    if ((Test-PermissionQueryNoResultsError -ErrorRecord $_) -or (Test-NotFoundError -ErrorRecord $_)) {
+                    if ((Test-PermissionQueryNoResultsError -ErrorRecord $_) -or (-not $StrictRead -and (Test-NotFoundError -ErrorRecord $_))) {
                         $states[$permission] = $false
                     }
                     else {
@@ -2120,7 +2182,7 @@ function Get-TargetedMailboxPermissionStates {
                     }).Count -gt 0
                 }
                 catch {
-                    if ((Test-PermissionQueryNoResultsError -ErrorRecord $_) -or (Test-NotFoundError -ErrorRecord $_)) {
+                    if ((Test-PermissionQueryNoResultsError -ErrorRecord $_) -or (-not $StrictRead -and (Test-NotFoundError -ErrorRecord $_))) {
                         $states[$permission] = $false
                     }
                     else {
@@ -2130,6 +2192,9 @@ function Get-TargetedMailboxPermissionStates {
             }
             'SendOnBehalf' {
                 $mailbox = Get-Mailbox -Identity $Target.Identity -ErrorAction Stop
+                if ($StrictRead -and (-not $mailbox -or -not $mailbox.PSObject.Properties['GrantSendOnBehalfTo'])) {
+                    throw 'Send on Behalf was not returned for the selected mailbox.'
+                }
                 if ($null -eq $identityKeys) {
                     $identityKeys = Get-MailboxPermissionSubjectIdentityKeys -Subject $Subject
                 }
@@ -2212,165 +2277,111 @@ function Set-MailboxPermissionsSafe {
         [ValidateSet('FullAccess', 'SendAs', 'SendOnBehalf')]
         [string[]]$Permissions,
         [Parameter(Mandatory = $true)][bool]$Present,
-        [bool]$AutoMapping = $true
+        [bool]$AutoMapping = $true,
+        [switch]$DeferAudit
     )
 
     $requestedPermissions = @($Permissions | Select-Object -Unique)
     $action = if ($Present) { 'GrantPermission' } else { 'RevokePermission' }
     $desiredState = if ($Present) { 'Present' } else { 'Absent' }
-    $correlationId = [guid]::NewGuid().ToString()
     $operationStates = @{}
-    $results = New-Object System.Collections.Generic.List[object]
 
     try {
-        $currentStates = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions $requestedPermissions
+        $currentStates = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions $requestedPermissions -StrictRead
     }
     catch {
         $message = Get-ExceptionText -ErrorRecord $_
         foreach ($permission in $requestedPermissions) {
             $details = if ($permission -eq 'FullAccess' -and $Present) { 'AutoMapping=' + $AutoMapping } else { '' }
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission $permission -PreviousState 'Unknown' -RequestedState $desiredState -Result 'PreCheckFailed' -Verified $false -CorrelationId $correlationId -Details $details -ErrorMessage $message
+            $outcome = New-ExchangeChangeOutcome $permission $null $desiredState $null $false 'Failed' "Pre-write read failed: $message"
+            Publish-ExchangeChangeOutcome $Target $Subject $action $outcome $details -DeferAudit:$DeferAudit
         }
-        throw
+        return
     }
 
     foreach ($permission in $requestedPermissions) {
         $previousState = if ([bool]$currentStates[$permission]) { 'Present' } else { 'Absent' }
         $details = if ($permission -eq 'FullAccess' -and $Present) { 'AutoMapping=' + $AutoMapping } else { '' }
-        if (([bool]$currentStates[$permission]) -eq $Present) {
-            Write-Host ("No change required: {0} is already {1}." -f $permission, $desiredState.ToLowerInvariant()) -ForegroundColor Yellow
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission $permission -PreviousState $previousState -RequestedState $desiredState -Result 'NoChange' -Verified $true -CorrelationId $correlationId -Details $details
-            $results.Add([pscustomobject]@{
-                Permission = $permission; Result = 'NoChange'; Verified = $true
-                PreviousState = $previousState; RequestedState = $desiredState; Message = ''
-            })
-            continue
-        }
-
-        $operationStates[$permission] = [pscustomobject]@{
-            Permission = $permission
-            PreviousState = $previousState
-            Details = $details
-            WriteAccepted = $false
-            WriteError = $null
+        $operationStates[$permission] = @{
+            Previous = $previousState; Observed = $previousState; Details = $details; Accepted = $null; Reason = ''
+            Result = if ($previousState -eq $desiredState) { 'NoChange' } else { 'NotAttempted' }
         }
     }
 
-    foreach ($permission in @($requestedPermissions | Where-Object { $operationStates.ContainsKey($_) })) {
+    foreach ($permission in $requestedPermissions) {
         $state = $operationStates[$permission]
+        if ($state.Result -eq 'NoChange') { continue }
         for ($attempt = 1; $attempt -le $script:WriteAttemptCount; $attempt++) {
+            if ($attempt -gt 1) {
+                try {
+                    $beforeRetry = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions @($permission) -StrictRead
+                    $state.Observed = if ($beforeRetry[$permission]) { 'Present' } else { 'Absent' }
+                    if ($state.Observed -eq $desiredState) { $state.Result='SuccessAfterVerification'; $state.Accepted=$null; break }
+                }
+                catch { $state.Observed=$null; $state.Reason += '; pre-retry read failed: ' + (Get-ExceptionText $_); break }
+            }
             try {
-                Invoke-MailboxPermissionWrite -Target $Target -Subject $Subject -Permission $permission -Present $Present -AutoMapping $AutoMapping
-                $state.WriteAccepted = $true
-                $state.WriteError = $null
+                Invoke-MailboxPermissionWrite -Target $Target -Subject $Subject -Permission $permission -Present $Present -AutoMapping $AutoMapping | Out-Null
+                $state.Accepted = $true
+                $state.Result = 'PendingPropagation'
+                $state.Reason = 'Write accepted; the requested direct right was not visible before the verification timeout.'
                 break
             }
             catch {
                 $writeError = $_
-                $state.WriteError = $writeError
-                $isTransient = Test-TransientError -ErrorRecord $writeError
-
-                if ($isTransient -and $attempt -lt $script:WriteAttemptCount) {
-                    Start-Sleep -Seconds 2
-                    try {
-                        $stateCheck = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions @($permission)
-                        if (([bool]$stateCheck[$permission]) -eq $Present) {
-                            $state.WriteAccepted = $true
-                            $state.WriteError = $null
-                            break
-                        }
-                    }
-                    catch {
-                        # Preserve the original write error and use the next safe attempt.
-                    }
-                    Write-Warning ("Retrying {0} after a transient service error; the current state was checked first." -f $permission)
-                    continue
-                }
-
+                $state.Reason = Get-ExceptionText $writeError
+                $rejected = Test-ExchangeWriteRejection $state.Reason
+                $state.Accepted = if ($rejected) { $false }
+                $state.Result = if ($rejected) { 'Failed' } else { 'VerificationFailed' }
                 Start-Sleep -Seconds 2
                 try {
-                    $stateCheck = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions @($permission)
-                    if (([bool]$stateCheck[$permission]) -eq $Present) {
-                        $state.WriteAccepted = $true
-                        $state.WriteError = $null
-                    }
+                    $stateCheck = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions @($permission) -StrictRead
+                    $state.Observed = if ($stateCheck[$permission]) { 'Present' } else { 'Absent' }
+                    if ($state.Observed -eq $desiredState) { $state.Result = 'SuccessAfterVerification'; $state.Accepted = $null; break }
                 }
-                catch {
-                    # Preserve the original write error as the primary failure.
-                }
-                break
+                catch { $state.Observed = $null; $state.Reason += '; read after write error failed: ' + (Get-ExceptionText $_); break }
+                if (-not $rejected -or -not (Test-TransientError $writeError)) { break }
             }
         }
     }
 
-    $pendingPermissions = @($operationStates.Keys | Where-Object {
-        $operationStates[$_].WriteAccepted
-    })
-    $verifiedPermissions = @{}
-    $lastVerificationError = $null
-
-    if ($pendingPermissions.Count -gt 0) {
+    if (@($operationStates.Values | Where-Object { $_.Accepted -eq $true }).Count) {
         $verificationStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         foreach ($offset in @(Get-MailboxPermissionVerificationOffsets)) {
+            $unverified = @($requestedPermissions | Where-Object {
+                $operationStates[$_].Accepted -eq $true -and $operationStates[$_].Result -ne 'Success'
+            })
+            if ($unverified.Count -eq 0) { break }
             $remainingMilliseconds = ([int64]$offset * 1000) - $verificationStopwatch.ElapsedMilliseconds
             if ($remainingMilliseconds -gt 0) {
                 Start-Sleep -Milliseconds ([int]$remainingMilliseconds)
             }
 
-            $unverified = @($pendingPermissions | Where-Object { -not $verifiedPermissions.ContainsKey($_) })
-            if ($unverified.Count -eq 0) { break }
-
-            try {
-                $verificationStates = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions $unverified
-                $lastVerificationError = $null
-                foreach ($permission in $unverified) {
-                    if (([bool]$verificationStates[$permission]) -eq $Present) {
-                        $verifiedPermissions[$permission] = $true
-                        $state = $operationStates[$permission]
-                        Write-Host ("Change completed and verified: {0} is {1}." -f $permission, $desiredState.ToLowerInvariant()) -ForegroundColor Green
-                        Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission $permission -PreviousState $state.PreviousState -RequestedState $desiredState -Result 'Success' -Verified $true -CorrelationId $correlationId -Details $state.Details
-                        $results.Add([pscustomobject]@{
-                            Permission = $permission; Result = 'Success'; Verified = $true
-                            PreviousState = $state.PreviousState; RequestedState = $desiredState; Message = ''
-                        })
+            foreach ($permission in $unverified) {
+                $state = $operationStates[$permission]
+                try {
+                    $verificationStates = Get-TargetedMailboxPermissionStates -Target $Target -Subject $Subject -Permissions @($permission) -StrictRead
+                    $state.Observed = if ($verificationStates[$permission]) { 'Present' } else { 'Absent' }
+                    if ($state.Observed -eq $desiredState) { $state.Result = 'Success'; $state.Reason = '' }
+                    else {
+                        $state.Result = 'PendingPropagation'
+                        $state.Reason = 'Write accepted; the requested direct right was not visible before the verification timeout.'
                     }
                 }
-            }
-            catch {
-                $lastVerificationError = $_
+                catch {
+                    $state.Observed = $null; $state.Result = 'VerificationFailed'
+                    $state.Reason = 'Write accepted; read-back failed: ' + (Get-ExceptionText $_)
+                }
             }
         }
         $verificationStopwatch.Stop()
     }
 
-    foreach ($permission in @($requestedPermissions | Where-Object { $operationStates.ContainsKey($_) })) {
-        if ($verifiedPermissions.ContainsKey($permission)) { continue }
-
+    foreach ($permission in $requestedPermissions) {
         $state = $operationStates[$permission]
-        if ($state.WriteAccepted) {
-            $pendingMessage = ("Exchange accepted the command, but the targeted read endpoint did not expose the final {0} state within {1} seconds. No duplicate write was sent." -f $permission, $script:PermissionVerificationTimeoutSeconds)
-            if ($lastVerificationError) {
-                $pendingMessage += ' Last verification error: ' + (Get-ExceptionText -ErrorRecord $lastVerificationError)
-            }
-            Write-Warning $pendingMessage
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission $permission -PreviousState $state.PreviousState -RequestedState $desiredState -Result 'PendingPropagation' -Verified $false -CorrelationId $correlationId -Details $state.Details -ErrorMessage $pendingMessage
-            $results.Add([pscustomobject]@{
-                Permission = $permission; Result = 'PendingPropagation'; Verified = $false
-                PreviousState = $state.PreviousState; RequestedState = $desiredState; Message = $pendingMessage
-            })
-        }
-        else {
-            $message = if ($state.WriteError) { Get-ExceptionText -ErrorRecord $state.WriteError } else { 'The Exchange permission command did not complete.' }
-            Write-Host ("{0} failed for {1}: {2}" -f $permission, $Subject.Identity, $message) -ForegroundColor Red
-            Write-AuditRecord -Action $action -Target $Target -Subject $Subject -Permission $permission -PreviousState $state.PreviousState -RequestedState $desiredState -Result 'Failed' -Verified $false -CorrelationId $correlationId -Details $state.Details -ErrorMessage $message
-            $results.Add([pscustomobject]@{
-                Permission = $permission; Result = 'Failed'; Verified = $false
-                PreviousState = $state.PreviousState; RequestedState = $desiredState; Message = $message
-            })
-        }
+        $outcome = New-ExchangeChangeOutcome $permission $state.Previous $desiredState $state.Observed $state.Accepted $state.Result $state.Reason
+        Publish-ExchangeChangeOutcome $Target $Subject $action $outcome $state.Details -DeferAudit:$DeferAudit
     }
-
-    return $results.ToArray()
 }
 function Get-CalendarPermissionState {
     param(
@@ -2795,6 +2806,8 @@ function Confirm-Action {
     $suffix = if ($Default -eq 'Yes') { '[Y/n]' } else { '[y/N]' }
     while ($true) {
         $answer = (Read-Host ("{0} {1}" -f $Prompt, $suffix)).Trim()
+        if ($answer -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+        if ($answer -eq '0') { return $false }
         if ([string]::IsNullOrWhiteSpace($answer)) {
             return ($Default -eq 'Yes')
         }
@@ -2830,7 +2843,7 @@ function Read-RequiredText {
     }
 }
 function Assert-MessageTraceCommands {
-    $missingCommands = @(@('Get-MessageTraceV2', 'Get-MessageTraceDetailV2') | Where-Object {
+    $missingCommands = @(@('Get-MessageTraceV2') | Where-Object {
         -not (Get-Command -Name $_ -ErrorAction SilentlyContinue)
     })
 
@@ -2892,11 +2905,22 @@ function Get-MessageTraceReceivedUtc {
         return [DateTime]::MinValue
     }
 
-    $received = [datetime]$receivedValue
-    if ($received.Kind -ne [DateTimeKind]::Utc) {
-        $received = [DateTime]::SpecifyKind($received, [DateTimeKind]::Utc)
+    return (ConvertFrom-ExchangeTraceTimestamp $receivedValue)
+}
+function ConvertFrom-ExchangeTraceTimestamp {
+    param($Value)
+    if ($null -eq $Value) { return [datetime]::MinValue }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    if ($Value -is [datetime]) {
+        # An unspecified Exchange timestamp represents UTC. A date already marked
+        # Local may be the result of deserializing a value supplied with an offset.
+        if ($Value.Kind -eq [DateTimeKind]::Local) { return $Value.ToUniversalTime() }
+        return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc)
     }
-    return $received
+    [datetimeoffset]$instant = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse([string]$Value,[Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AssumeUniversal,[ref]$instant)) { return $instant.UtcDateTime }
+    return [datetime]::MinValue
 }
 function Format-MessageTraceLocalTime {
     param([Parameter(Mandatory = $true)][datetime]$UtcDateTime)
@@ -2904,14 +2928,14 @@ function Format-MessageTraceLocalTime {
     if ($UtcDateTime -eq [DateTime]::MinValue) {
         return ''
     }
-    return (ConvertFrom-MessageTraceUtc -UtcDateTime $UtcDateTime).ToString('dd/MM/yyyy HH:mm:ss')
+    return ([DateTimeOffset]$UtcDateTime).ToLocalTime().ToString('dd/MM/yyyy HH:mm:ss zzz')
 }
 function Test-MessageTraceSmtpAddress {
-    param([Parameter(Mandatory = $true)][string]$Value)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
 
     try {
         $parsedAddress = [System.Net.Mail.MailAddress]$Value
-        return (-not [string]::IsNullOrWhiteSpace($parsedAddress.Address) -and $parsedAddress.Address.Contains('@'))
+        return ($Value -notmatch '[\s\x00-\x1f\x7f,;|]' -and $parsedAddress.Address -ieq $Value -and $parsedAddress.Address.Contains('@'))
     }
     catch {
         return $false
@@ -2955,7 +2979,7 @@ function Resolve-MessageTraceAddressInput {
             throw "'$value' is not a valid SMTP email address."
         }
 
-        $recipient = Resolve-ExchangeRecipientSearch -SearchText $value -OperationLabel 'message trace'
+        $recipient = if (-not $QuickLookup) { Resolve-ExchangeRecipientSearch -SearchText $value -OperationLabel 'message trace' }
         if ($recipient) {
             $smtpAddress = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'PrimarySmtpAddress')
             if (-not [string]::IsNullOrWhiteSpace($smtpAddress)) {
@@ -2973,7 +2997,7 @@ function Resolve-MessageTraceAddressInput {
         return [pscustomobject]@{
             Address        = $parsedAddress.Address
             DisplayName    = ''
-            Type           = 'ExternalSmtpAddress'
+            Type           = if ($QuickLookup) { 'LiteralSmtpAddress' } else { 'ExternalSmtpAddress' }
             IsInternal     = $false
             IsDomainFilter = $false
         }
@@ -3013,6 +3037,7 @@ function Read-MessageTraceAddress {
             'name or email address'
         }
         $inputText = (Read-Host ("{0} {1}{2}" -f $Label, $inputDescription, $suffix)).Trim()
+        if ($inputText -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
         if ($inputText -eq '0') {
             $script:MessageTraceWizardCancelled = $true
             return $null
@@ -3068,7 +3093,7 @@ function Read-MessageTraceAddress {
                 Write-Host ("Resolved {0}: {1} <{2}>" -f $Label.ToLowerInvariant(), $resolved.DisplayName, $resolved.Address) -ForegroundColor Cyan
             }
             else {
-                Write-Host ("Using external SMTP address: {0}" -f $resolved.Address) -ForegroundColor Cyan
+                Write-Host ("Using literal SMTP address: {0} (not verified in the directory)" -f $resolved.Address) -ForegroundColor Cyan
             }
             return $resolved
         }
@@ -3113,6 +3138,8 @@ function Read-MessageTraceStatus {
 }
 function Read-MessageTraceSubjectFilter {
     $subject = (Read-Host 'Subject text (optional; Enter to skip)').Trim()
+    if ($subject -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+    if ($subject -eq '0') { $script:MessageTraceWizardCancelled = $true; return $null }
     if (-not $subject) {
         return $null
     }
@@ -3145,6 +3172,8 @@ function Read-MessageTraceIpAddress {
 
     while ($true) {
         $value = (Read-Host ("{0} (optional; Enter to skip)" -f $Label)).Trim()
+        if ($value -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+        if ($value -eq '0') { $script:MessageTraceWizardCancelled = $true; return '' }
         if (-not $value) {
             return ''
         }
@@ -3178,6 +3207,7 @@ function Read-LocalMessageTraceDateTime {
         }
 
         $value = (Read-Host $promptText).Trim()
+        if ($value -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
         if (-not $value -and $null -ne $DefaultValue) {
             return [DateTime]::SpecifyKind(([datetime]$DefaultValue), [DateTimeKind]::Local)
         }
@@ -3295,6 +3325,8 @@ function Read-MessageTraceGuid {
 
     while ($true) {
         $value = (Read-Host $Prompt).Trim()
+        if ($value -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+        if ($value -eq '0') { $script:MessageTraceWizardCancelled = $true; return '' }
         if (-not $value) {
             return ''
         }
@@ -3306,7 +3338,7 @@ function Read-MessageTraceGuid {
     }
 }
 function Read-MessageTraceCriteria {
-    param([Parameter(Mandatory = $true)][ValidateSet('Sender', 'Recipient', 'Between', 'MessageId', 'Advanced')][string]$SearchType)
+    param([Parameter(Mandatory = $true)][ValidateSet('Sender', 'Recipient', 'Between', 'MessageId', 'TraceId', 'Advanced')][string]$SearchType)
 
     $script:MessageTraceWizardCancelled = $false
     $sender = $null
@@ -3333,6 +3365,7 @@ function Read-MessageTraceCriteria {
         }
         'MessageId' {
             $messageId = (Read-Host 'Full Internet Message-ID, including angle brackets when present (0 to cancel)').Trim()
+            if ($messageId -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
             if ($messageId -eq '0') {
                 $script:MessageTraceWizardCancelled = $true
             }
@@ -3340,6 +3373,10 @@ function Read-MessageTraceCriteria {
                 Write-Warning 'The Internet Message-ID is required.'
                 return $null
             }
+        }
+        'TraceId' {
+            $messageTraceId = Read-MessageTraceGuid 'Exchange Message Trace ID GUID (0 to cancel)'
+            if (-not $messageTraceId) { return $null }
         }
         'Advanced' {
             while ($true) {
@@ -3352,9 +3389,14 @@ function Read-MessageTraceCriteria {
                 $status = Read-MessageTraceStatus
                 if ($script:MessageTraceWizardCancelled) { return $null }
                 $messageId = (Read-Host 'Internet Message-ID (optional; Enter to skip)').Trim()
+                if ($messageId -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+                if ($messageId -eq '0') { $script:MessageTraceWizardCancelled = $true; return $null }
                 $messageTraceId = Read-MessageTraceGuid -Prompt 'Exchange Message Trace ID GUID (optional; Enter to skip)'
+                if ($script:MessageTraceWizardCancelled) { return $null }
                 $fromIp = Read-MessageTraceIpAddress -Label 'Source/From IP address'
+                if ($script:MessageTraceWizardCancelled) { return $null }
                 $toIp = Read-MessageTraceIpAddress -Label 'Destination/To IP address'
+                if ($script:MessageTraceWizardCancelled) { return $null }
 
                 $hasNarrowingFilter = $sender -or $recipient -or $subjectFilter -or $messageId -or $messageTraceId -or $fromIp -or $toIp
                 if ($hasNarrowingFilter) {
@@ -3525,6 +3567,7 @@ function Invoke-MessageTraceSearch {
     param([Parameter(Mandatory = $true)]$Criteria)
 
     $resultMap = @{}
+    $windowMap = @{}
     $queryCount = 0
     $complete = $true
     $incompleteReason = ''
@@ -3544,9 +3587,6 @@ function Invoke-MessageTraceSearch {
         $previousContinuationKey = ''
 
         while ($true) {
-            Wait-MessageTraceRequestSlot
-            $queryCount++
-
             $queryParameters = @{
                 StartDate   = $window.StartUtc
                 EndDate     = $queryEndUtc
@@ -3566,9 +3606,13 @@ function Invoke-MessageTraceSearch {
             if ($Criteria.FromIP) { $queryParameters['FromIP'] = $Criteria.FromIP }
             if ($Criteria.ToIP) { $queryParameters['ToIP'] = $Criteria.ToIP }
 
+            $attempts = @{ Count = 0 }
             $rawBatch = @(Invoke-ReadWithRetry -Operation 'Search Exchange Online message trace' -ScriptBlock {
-                @(Get-MessageTraceV2 @queryParameters)
+                Wait-MessageTraceRequestSlot
+                $attempts.Count++
+                Get-MessageTraceV2 @queryParameters
             })
+            $queryCount += $attempts.Count
             # Exchange can return a null pipeline item when a query has no
             # matching messages. Windows PowerShell 5.1 preserves that item in
             # some nested array-return paths, so normalize it before processing.
@@ -3577,6 +3621,13 @@ function Invoke-MessageTraceSearch {
             foreach ($trace in $batch) {
                 if ($null -eq $trace) { continue }
                 $key = Get-MessageTraceResultKey -Trace $trace
+                $received = Get-MessageTraceReceivedUtc -Trace $trace
+                # Windows are visited newest first. Keep the first *containing* query interval,
+                # even if the first projection itself was returned outside the requested bounds.
+                if (-not $windowMap.ContainsKey($key) -and $received -ne [datetime]::MinValue -and
+                    $received -ge $window.StartUtc -and $received -le $queryEndUtc -and $queryEndUtc -gt $window.StartUtc) {
+                    $windowMap[$key] = [pscustomobject]@{ StartUtc = $window.StartUtc; EndUtc = $queryEndUtc }
+                }
                 if (-not $resultMap.ContainsKey($key)) {
                     $resultMap[$key] = $trace
                     if ($resultMap.Count -ge $script:MessageTraceResultLimit) {
@@ -3603,6 +3654,8 @@ function Invoke-MessageTraceSearch {
                 break
             }
             if ($nextEndUtc -le $window.StartUtc) {
+                $complete = $false
+                $incompleteReason = 'A full trace page reached the start boundary without a usable continuation interval.'
                 break
             }
 
@@ -3635,10 +3688,12 @@ function Invoke-MessageTraceSearch {
         Complete         = $complete
         IncompleteReason = $incompleteReason
         QueryCount       = $queryCount
+        SearchId         = [guid]::NewGuid().ToString()
+        WindowsByResult  = $windowMap
     }
 }
 function Get-MessageTraceDetailEvents {
-    param([Parameter(Mandatory = $true)]$Trace)
+    param([Parameter(Mandatory = $true)]$Trace, [Parameter(Mandatory = $true)]$SearchResult)
 
     $messageTraceId = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'MessageTraceId')
     $recipientAddress = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'RecipientAddress')
@@ -3646,28 +3701,55 @@ function Get-MessageTraceDetailEvents {
         throw 'The selected result does not contain the Message Trace ID and recipient address required for detailed tracing.'
     }
 
-    Wait-MessageTraceRequestSlot
+    $window = $SearchResult.WindowsByResult[(Get-MessageTraceResultKey -Trace $Trace)]
+    $received = Get-MessageTraceReceivedUtc -Trace $Trace
+    if (-not $window -or $received -eq [datetime]::MinValue -or $received -lt $window.StartUtc -or
+        $received -gt $window.EndUtc -or $window.EndUtc -le $window.StartUtc -or
+        ($window.EndUtc - $window.StartUtc).TotalDays -gt 10) {
+        throw 'No valid containing search interval was retained for this trace. Run a new trace with explicit dates.'
+    }
+    $command = Get-Command Get-MessageTraceDetailV2 -ErrorAction SilentlyContinue
+    if (-not $command -or -not $command.Parameters -or -not $command.Parameters.ContainsKey('StartDate') -or
+        -not $command.Parameters.ContainsKey('EndDate')) {
+        throw 'This session does not expose Message Trace V2 detail with StartDate and EndDate; check access and update the Exchange module. The default interval will not be used.'
+    }
     $details = @(Invoke-ReadWithRetry -Operation 'Read detailed Exchange message trace' -ScriptBlock {
-        @(Get-MessageTraceDetailV2 -MessageTraceId ([Guid]$messageTraceId) -RecipientAddress $recipientAddress -ErrorAction Stop)
+        Wait-MessageTraceRequestSlot
+        Get-MessageTraceDetailV2 -MessageTraceId ([Guid]$messageTraceId) -RecipientAddress $recipientAddress `
+            -StartDate $window.StartUtc -EndDate $window.EndUtc -ErrorAction Stop
     })
 
-    return @($details | Sort-Object @{ Expression = {
-        $dateValue = Get-SafeProperty -InputObject $_ -Name 'Date'
-        if ($null -eq $dateValue) { [DateTime]::MinValue } else { [datetime]$dateValue }
-    } })
+    return @($details | Where-Object { $null -ne $_ } | Sort-Object @{ Expression = { Get-MessageTraceDetailUtc $_ } })
+}
+function Get-MessageTraceDetailKey {
+    param($Trace, $SearchResult)
+    $id = ConvertTo-PlainString (Get-SafeProperty $Trace 'MessageTraceId')
+    $recipient = ConvertTo-PlainString (Get-SafeProperty $Trace 'RecipientAddress')
+    if (-not $id -or -not $recipient) { return "$($SearchResult.SearchId)|$(Get-MessageTraceResultKey $Trace)" }
+    return ("{0}|{1}|{2}" -f $SearchResult.SearchId, $id, $recipient.Trim()).ToLowerInvariant()
+}
+function Get-CachedMessageTraceDetail {
+    param($Trace, $SearchResult, [hashtable]$DetailCache, [switch]$RetryFailed)
+
+    $key = Get-MessageTraceDetailKey $Trace $SearchResult
+    if ($DetailCache.ContainsKey($key) -and (-not $RetryFailed -or $DetailCache[$key].Status -ne 'Failed')) {
+        return $DetailCache[$key]
+    }
+    try {
+        $events = @(Get-MessageTraceDetailEvents -Trace $Trace -SearchResult $SearchResult)
+        $status = if ($events.Count) { 'Retrieved' } else { 'NoEvents' }
+        $entry = [pscustomobject]@{ Status = $status; Events = $events; Error = ''; ObservedAtUtc = [datetime]::UtcNow }
+    }
+    catch {
+        $entry = [pscustomobject]@{ Status = 'Failed'; Events = @(); Error = Protect-EvidenceError (Get-ExceptionText $_); ObservedAtUtc = [datetime]::UtcNow }
+    }
+    $DetailCache[$key] = $entry
+    return $entry
 }
 function Get-MessageTraceDetailUtc {
     param([Parameter(Mandatory = $true)]$Detail)
 
-    $dateValue = Get-SafeProperty -InputObject $Detail -Name 'Date'
-    if ($null -eq $dateValue) {
-        return [DateTime]::MinValue
-    }
-    $date = [datetime]$dateValue
-    if ($date.Kind -ne [DateTimeKind]::Utc) {
-        $date = [DateTime]::SpecifyKind($date, [DateTimeKind]::Utc)
-    }
-    return $date
+    return (ConvertFrom-ExchangeTraceTimestamp (Get-SafeProperty $Detail 'Date'))
 }
 function Get-MessageTraceStatusColor {
     param([string]$Status)
@@ -3699,27 +3781,20 @@ function Show-MessageTraceDetail {
     param(
         [Parameter(Mandatory = $true)]$Trace,
         [Parameter(Mandatory = $true)]$Criteria,
+        [Parameter(Mandatory = $true)]$SearchResult,
         [Parameter(Mandatory = $true)][hashtable]$DetailCache
     )
 
-    $key = Get-MessageTraceResultKey -Trace $Trace
     $messageTraceId = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'MessageTraceId')
     $auditTarget = New-MessageTraceAuditTarget -Criteria $Criteria -Identity $messageTraceId
 
-    try {
-        if ($DetailCache.ContainsKey($key)) {
-            $details = @($DetailCache[$key])
-        }
-        else {
-            $details = @(Get-MessageTraceDetailEvents -Trace $Trace)
-            $DetailCache[$key] = @($details)
-        }
+    $entry = Get-CachedMessageTraceDetail -Trace $Trace -SearchResult $SearchResult -DetailCache $DetailCache -RetryFailed
+    if ($entry.Status -eq 'Failed') {
+        Write-AuditRecord -Action 'ViewMessageTraceDetail' -Target $auditTarget -Result 'Failed' -Verified $false -Details 'Scope=SelectedRecipient' -ErrorMessage $entry.Error
+        Write-Warning $entry.Error
+        return
     }
-    catch {
-        $message = Get-ExceptionText -ErrorRecord $_
-        Write-AuditRecord -Action 'ViewMessageTraceDetail' -Target $auditTarget -Result 'Failed' -Verified $false -Details (Get-MessageTraceCriteriaDetails -Criteria $Criteria) -ErrorMessage $message
-        throw
-    }
+    $details = @($entry.Events)
 
     $receivedUtc = Get-MessageTraceReceivedUtc -Trace $Trace
     $status = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'Status')
@@ -3780,6 +3855,223 @@ function Get-UniqueMessageTraceExportPath {
     }
     return $path
 }
+function Protect-EvidenceError {
+    param([string]$Text)
+    $clean = $Text -replace '(?i)\b(Bearer|Basic|Negotiate)\s+\S+', '$1 [redacted]' `
+        -replace '(?i)(\b(?:access_token|refresh_token|id_token|client_secret|password|authorization|cookie|sig)\b["'']?\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^\s,;&]+)', '$1[redacted]' `
+        -replace '[\x00-\x1f\x7f]+', ' '
+    return $clean.Substring(0, [Math]::Min($clean.Length, 500))
+}
+function Export-ToolkitEvidenceCsv {
+    param([string]$LiteralPath, [string[]]$Columns, [AllowEmptyCollection()][object[]]$Rows = @())
+    $data = @($Rows | Where-Object { $null -ne $_ })
+    if ($data.Count) {
+        $data | Select-Object -Property $Columns | Export-Csv -LiteralPath $LiteralPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    }
+    else {
+        ('"' + ($Columns -join '","') + '"') | Set-Content -LiteralPath $LiteralPath -Encoding UTF8 -ErrorAction Stop
+    }
+}
+function Get-ToolkitLedgerColumns {
+    return @('SchemaVersion','Service','TenantKey','ToolVersion','BatchId','TicketRef','RowNumber','CorrelationId','Operation','Step',
+        'TargetId','TargetIdentity','SubjectId','SubjectIdentity','Previous','Requested','Observed','WriteAccepted','Verified','Result','Reason','ObservedAtUtc')
+}
+function Test-ToolkitGuid {
+    param([string]$Value)
+    $id = [guid]::Empty
+    return ([guid]::TryParseExact($Value, 'D', [ref]$id) -and $id -ne [guid]::Empty)
+}
+function Get-ToolkitTenantKey {
+    if (-not (Test-ToolkitGuid $script:ExchangeTenantId)) { throw 'The connected Exchange tenant ID is not verified. Reconnect in a fresh window before applying or rechecking a batch.' }
+    return $script:ExchangeTenantId.ToLowerInvariant()
+}
+function New-ToolkitBatch {
+    $tenantKey = Get-ToolkitTenantKey
+    $ticket = (Read-Host 'Optional ticket reference (Enter to skip; 0 to cancel)').Trim()
+    if ($ticket -eq '0') { return }
+    if ($ticket -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
+    if ($ticket -and $ticket -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') { throw 'Ticket reference must be 1–40 letters, digits, dots, underscores, slashes or dashes.' }
+    return @{ Id = [guid]::NewGuid().ToString(); Ticket = $ticket; TenantKey = $tenantKey; Rows = New-Object System.Collections.Generic.List[object] }
+}
+function ConvertTo-ToolkitLedgerValue {
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    return (ConvertTo-Json -InputObject $Value -Compress -Depth 4)
+}
+function ConvertFrom-ToolkitLedgerValue {
+    param([string]$Value)
+    # Wrap scalars for Windows PowerShell 5.1 and require the exact canonical encoding.
+    $parsed = ConvertFrom-Json -InputObject ('{"value":' + $Value + '}') -ErrorAction Stop
+    if ((ConvertTo-ToolkitLedgerValue $parsed.value) -cne $Value) { throw 'Noncanonical state value.' }
+    return $parsed.value
+}
+function Add-ToolkitBatchStep {
+    param($Batch, [int]$RowNumber, [string]$Operation, [string]$Step, $Target, $Subject, $Outcome, [string]$AuditAction, [string]$Extra = '')
+    $record = [pscustomobject][ordered]@{
+        SchemaVersion = '1'; Service = $script:CurrentService; TenantKey = $Batch.TenantKey; ToolVersion = $script:ToolVersion
+        BatchId = $Batch.Id; TicketRef = $Batch.Ticket; RowNumber = $RowNumber; CorrelationId = $Outcome.CorrelationId
+        Operation = $Operation; Step = $Step; TargetId = Get-SafeProperty $Target 'ObjectId'; TargetIdentity = $Target.Identity
+        SubjectId = Get-SafeProperty $Subject 'ObjectId'; SubjectIdentity = Get-SafeProperty $Subject 'Identity'
+        Previous = ConvertTo-ToolkitLedgerValue $Outcome.Previous; Requested = ConvertTo-ToolkitLedgerValue $Outcome.Requested
+        Observed = ConvertTo-ToolkitLedgerValue $Outcome.Observed; WriteAccepted = $Outcome.WriteAccepted; Verified = $Outcome.Verified
+        Result = $Outcome.Result; Reason = Protect-EvidenceError $Outcome.Reason; ObservedAtUtc = ([datetimeoffset]$Outcome.ObservedAtUtc).ToString('o')
+    }
+    $Batch.Rows.Add($record)
+    $details = "BatchId=$($Batch.Id);RowNumber=$RowNumber;Step=$Step"
+    if ($Batch.Ticket) { $details += ";TicketRef=$($Batch.Ticket)" }
+    if ($Extra) { $details += ";$Extra" }
+    try {
+        Write-AuditRecord -Action $AuditAction -Target $Target -Subject $Subject -Permission $Step -PreviousState $Outcome.Previous `
+            -RequestedState $Outcome.Requested -Result $Outcome.Result -Verified $Outcome.Verified -CorrelationId $Outcome.CorrelationId `
+            -Details $details -ErrorMessage $record.Reason
+    }
+    catch { Write-Warning ('Audit append failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Export-ToolkitBatch {
+    param($Batch)
+    try {
+        $path = Get-UniqueMessageTraceExportPath "Batch-Steps-v1-$($Batch.Id)"
+        Export-ToolkitEvidenceCsv -LiteralPath $path -Columns (Get-ToolkitLedgerColumns) -Rows $Batch.Rows.ToArray()
+        Write-Host ("Batch step ledger: {0}" -f $path)
+    }
+    catch { Write-Warning ('Step-ledger export failed; the tenant outcome is unchanged: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Import-ToolkitBatchLedger {
+    param([string]$Path)
+    $tenant = Get-ToolkitTenantKey
+    $columns = @(Get-ToolkitLedgerColumns)
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)
+    if ($lines.Count -lt 2 -or $lines[0] -cne ('"' + ($columns -join '","') + '"')) {
+        throw 'Use a Batch-Steps-v1 ledger exported by this toolkit, not an input, preview, summary or legacy CSV.'
+    }
+    $csvField = '(?:"(?:[^"\r\n]|"")*")?'
+    $shape = '^{0}(?:,{0}){{{1}}}$' -f $csvField, ($columns.Count - 1)
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -cnotmatch $shape) { throw "Malformed step-ledger CSV record at physical line $($i + 1)." }
+    }
+    $rows = @($lines | ConvertFrom-Csv)
+    $batchId = $rows[0].BatchId
+    $correlations = @{}; $steps = @{}; $rowKeys = @{}
+    foreach ($row in $rows) {
+        [int]$number = 0
+        [datetimeoffset]$timestamp = [datetimeoffset]::MinValue
+        if ($row.SchemaVersion -cne '1' -or $row.Service -cne $script:CurrentService -or $row.TenantKey -cne $tenant -or
+            $row.BatchId -cne $batchId -or -not (Test-ToolkitGuid $batchId) -or -not (Test-ToolkitGuid $row.CorrelationId) -or
+            $correlations.ContainsKey($row.CorrelationId) -or -not [int]::TryParse($row.RowNumber, [ref]$number) -or $number -lt 2 -or
+            -not $row.ToolVersion -or $row.TicketRef -cne $rows[0].TicketRef -or $row.Operation -cne $rows[0].Operation -or
+            ($row.TicketRef -and $row.TicketRef -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$') -or
+            -not [datetimeoffset]::TryParseExact($row.ObservedAtUtc, 'o', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$timestamp) -or $timestamp.Offset.Ticks -ne 0 -or
+            $row.Result -cnotin @('NoChange','Success','SuccessAfterVerification','PendingPropagation','VerificationFailed','Failed','NotAttempted','Cancelled') -or
+            $row.Verified -cnotin @('True','False') -or $row.WriteAccepted -cnotin @('','True','False') -or
+            (($row.Verified -ceq 'True') -ne ($row.Result -cin @('NoChange','Success','SuccessAfterVerification')))) {
+            throw 'Invalid or mixed step ledger: check schema, service, connected tenant, batch ID, correlation, row and outcome fields.'
+        }
+        $stepKey = "$number|$($row.Step)"
+        $rowKey = "$($row.TargetId)|$($row.TargetIdentity)|$($row.SubjectId)|$($row.SubjectIdentity)"
+        if ($steps.ContainsKey($stepKey) -or ($rowKeys.ContainsKey($number) -and $rowKeys[$number] -cne $rowKey)) { throw 'Duplicate step or inconsistent target in one source row.' }
+        $correlations[$row.CorrelationId] = $true; $steps[$stepKey] = $true; $rowKeys[$number] = $rowKey
+        try {
+            $requested = ConvertFrom-ToolkitLedgerValue $row.Requested
+            $previous = ConvertFrom-ToolkitLedgerValue $row.Previous
+            $observed = ConvertFrom-ToolkitLedgerValue $row.Observed
+            Assert-ToolkitLedgerStep -Row $row -Requested $requested -Previous $previous -Observed $observed
+        }
+        catch { throw ("Invalid step or recorded value at source row {0}: {1}" -f $number, (Protect-EvidenceError (Get-ExceptionText $_))) }
+        $row | Add-Member NoteProperty RequestedValue $requested
+    }
+    return $rows
+}
+function Invoke-ToolkitBatchRecheck {
+    param([string]$Path, [switch]$IncludeVerified)
+    $original = @(Import-ToolkitBatchLedger $Path)
+    $steps = @($original | Where-Object { $IncludeVerified -or $_.Verified -eq 'False' })
+    $cache = @{}
+    $rows = @(foreach ($step in $steps) {
+        $value = $null; $reason = ''
+        try {
+            $live = Get-ToolkitLiveBatchState -Row $step -Cache $cache
+            $value = $live.Value
+            $reason = $live.Reason
+            $status = if ($live.Status) { $live.Status }
+                elseif ((ConvertTo-ToolkitLedgerValue $value) -ieq $step.Requested) { 'NowMatches' }
+                else { 'StillDifferent' }
+        }
+        catch { $status = 'Unavailable'; $reason = Get-ExceptionText $_ }
+        [pscustomobject][ordered]@{
+            BatchId = $step.BatchId; Service = $step.Service; TenantKey = $step.TenantKey; RowNumber = $step.RowNumber
+            CorrelationId = $step.CorrelationId; Operation = $step.Operation; Step = $step.Step; TargetIdentity = $step.TargetIdentity
+            SubjectIdentity = $step.SubjectIdentity; Requested = $step.Requested; OriginalResult = $step.Result
+            CurrentObserved = ConvertTo-ToolkitLedgerValue $value; RecheckStatus = $status
+            Reason = Protect-EvidenceError $reason; ObservedAtUtc = [datetime]::UtcNow.ToString('o')
+            ObservedAtLocal = [datetimeoffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    })
+    $outPath = Get-UniqueMessageTraceExportPath "Batch-Recheck-$($original[0].BatchId)"
+    Export-ToolkitEvidenceCsv -LiteralPath $outPath -Rows $rows -Columns @('BatchId','Service','TenantKey','RowNumber','CorrelationId',
+        'Operation','Step','TargetIdentity','SubjectIdentity','Requested','OriginalResult','CurrentObserved','RecheckStatus','Reason','ObservedAtUtc','ObservedAtLocal')
+    $rows | Format-Table RowNumber, Step, OriginalResult, CurrentObserved, RecheckStatus, Reason -Wrap | Out-Host
+    Write-Host ("Rechecked {0} of {1} step(s). Current state does not establish the cause of the change. New report: {2}" -f $rows.Count,$original.Count,$outPath)
+    return $outPath
+}
+function Invoke-ToolkitBatchRecheckMenu {
+    $path = Read-BulkCsvPath -Purpose 'recheck an existing Batch-Steps-v1 ledger (read-only)'
+    if (-not $path) { return }
+    $all = Confirm-Action -Prompt 'Include previously verified steps? No means unresolved steps only' -Default No
+    Invoke-ToolkitBatchRecheck -Path $path -IncludeVerified:$all | Out-Null
+}
+function Assert-ToolkitLedgerStep {
+    param($Row, $Requested, $Previous, $Observed)
+    $allowed = switch -CaseSensitive ($Row.Operation) {
+        'ExchangeGroupMembers' { @('Member') }
+        'ExchangeGroupOwners' { @('Owner') }
+        'ExchangeMailboxDelegates' { @('FullAccess','SendAs','SendOnBehalf') }
+    }
+    if ($Row.Step -cnotin $allowed) { throw 'Unknown Exchange operation/step pair.' }
+    foreach ($identity in @($Row.TargetIdentity,$Row.SubjectIdentity)) {
+        if (-not (Test-MessageTraceSmtpAddress $identity) -and -not (Test-ToolkitGuid $identity)) { throw 'Expected a complete SMTP identity or object GUID.' }
+    }
+    foreach ($id in @($Row.TargetId,$Row.SubjectId)) {
+        if ($id -and -not (Test-ToolkitGuid $id)) { throw 'Object IDs must be GUIDs when present.' }
+    }
+    if ($Requested -cnotin @('Present','Absent')) { throw 'Expected Present or Absent.' }
+    foreach ($state in @($Previous,$Observed)) {
+        if ($null -ne $state -and $state -cnotin @('Present','Absent')) { throw 'Invalid observation state.' }
+    }
+}
+function Resolve-ExchangeBatchIdentity {
+    param([string]$Identity,[string]$Id,[hashtable]$Cache)
+    $key = "$Identity|$Id"
+    if (-not $Cache.ContainsKey($key)) {
+        $recipient = Get-ExactExchangeRecipient -Identity $Identity -Live -ThrowIfAmbiguous
+        if (-not $recipient -and $Id -and $Identity -ine $Id) { $recipient = Get-ExactExchangeRecipient -Identity $Id -Live -ThrowIfAmbiguous }
+        if (-not $recipient) { throw 'A unique live Exchange recipient was not found.' }
+        $live = ConvertTo-TargetFromExchangeRecipient $recipient -ReadOnly
+        if ($Id -and -not $live.ObjectId) { throw 'The expected stable ID was not exposed by the live read.' }
+        $Cache[$key] = @{ Target = $live; Mismatch = ($Id -and $live.ObjectId -ine $Id) }
+    }
+    return $Cache[$key]
+}
+function Get-ToolkitLiveBatchState {
+    param($Row,[hashtable]$Cache)
+    $target = Resolve-ExchangeBatchIdentity $Row.TargetIdentity $Row.TargetId $Cache
+    if ($target.Mismatch) { return @{ Value = $null; Status = 'IdentityMismatch'; Reason = 'The target is now a different object.' } }
+    $subject = Resolve-ExchangeBatchIdentity $Row.SubjectIdentity $Row.SubjectId $Cache
+    if ($subject.Mismatch) { return @{ Value = $null; Status = 'IdentityMismatch'; Reason = 'The principal is now a different object.' } }
+    $types = if ($Row.Operation -eq 'ExchangeMailboxDelegates') { @('SharedMailbox','UserMailbox') } else { @('MailUniversalDistributionGroup','MailUniversalSecurityGroup') }
+    if ($target.Target.Type -notin $types) { return @{ Value = $null; Status = 'IdentityMismatch'; Reason = 'The live target type is incompatible with the original step.' } }
+    $present = Invoke-ReadWithRetry -Operation 'Read prior Exchange assignment' -ScriptBlock {
+        if ($Row.Operation -eq 'ExchangeMailboxDelegates') {
+            $states = Get-TargetedMailboxPermissionStates -Target $target.Target -Subject $subject.Target -Permissions @($Row.Step) -StrictRead
+            $states[$Row.Step]
+        }
+        elseif ($Row.Step -eq 'Owner') {
+            @(Get-ExchangeGroupOwners -Target $target.Target -LivePrincipals -LiveCache $Cache | Where-Object { Test-ExchangeRecipientMatch $subject.Target $_ }).Count -gt 0
+        }
+        else { Test-AssignmentState -Target $target.Target -Subject $subject.Target -Permission $Row.Step }
+    }
+    return @{ Value = $(if ($present -eq $true) { 'Present' } else { 'Absent' }); Status = ''; Reason = $(if ($Row.Step -eq 'FullAccess') { 'Direct Full Access only; AutoMapping not checked.' } else { '' }) }
+}
 function ConvertTo-MessageTraceSummaryExportRow {
     param(
         [Parameter(Mandatory = $true)]$Trace,
@@ -3839,25 +4131,44 @@ function Export-MessageTraceSummary {
 }
 function Export-MessageTraceDetails {
     param(
-        [Parameter(Mandatory = $true)][object[]]$Results,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Results,
         [Parameter(Mandatory = $true)]$Criteria,
+        [Parameter(Mandatory = $true)]$SearchResult,
         [Parameter(Mandatory = $true)][hashtable]$DetailCache,
         [string]$BaseName = 'MessageTrace-Details'
     )
 
     $rows = New-Object System.Collections.ArrayList
-    foreach ($trace in $Results) {
-        $key = Get-MessageTraceResultKey -Trace $trace
-        if (-not $DetailCache.ContainsKey($key)) {
-            continue
-        }
+    $coverage = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($trace in @($Results | Where-Object { $null -ne $_ })) {
+        $key = Get-MessageTraceDetailKey $trace $SearchResult
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $entry = $DetailCache[$key]
+        $events = if ($entry) { $entry.Events }
+        $events = @($events | Where-Object { $null -ne $_ })
+        $window = $SearchResult.WindowsByResult[(Get-MessageTraceResultKey $trace)]
 
         $messageTraceId = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'MessageTraceId')
         $messageId = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'MessageId')
         $sender = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'SenderAddress')
         $recipient = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'RecipientAddress')
         $subject = ConvertTo-PlainString (Get-SafeProperty -InputObject $Trace -Name 'Subject')
-        foreach ($detail in @($DetailCache[$key])) {
+        $lastEvent = if ($events.Count) { $events[-1] }
+        $lastUtc = if ($lastEvent) { Get-MessageTraceDetailUtc $lastEvent } else { [datetime]::MinValue }
+        $coverage.Add([pscustomobject]@{
+            MessageTraceId = $messageTraceId; MessageId = $messageId; RecipientAddress = $recipient
+            WindowStartUtc = if ($window) { $window.StartUtc.ToString('o') }
+            WindowEndUtc = if ($window) { $window.EndUtc.ToString('o') }
+            SearchComplete = $SearchResult.Complete
+            DetailStatus = if ($entry) { $entry.Status } else { 'NotRequested' }
+            EventCount = $events.Count; LastEvent = Get-SafeProperty $lastEvent 'Event'
+            LastEventUtc = if ($lastUtc -ne [datetime]::MinValue) { $lastUtc.ToString('o') }
+            Error = if ($entry) { $entry.Error }
+            SearchIncompleteReason = $SearchResult.IncompleteReason
+        })
+        foreach ($detail in $events) {
             $eventUtc = Get-MessageTraceDetailUtc -Detail $detail
             $eventLocal = if ($eventUtc -eq [DateTime]::MinValue) { $null } else { ConvertFrom-MessageTraceUtc -UtcDateTime $eventUtc }
             [void]$rows.Add([pscustomobject][ordered]@{
@@ -3880,15 +4191,17 @@ function Export-MessageTraceDetails {
         }
     }
 
-    if ($rows.Count -eq 0) {
-        Write-Warning 'No retrieved message-detail events are available to export.'
-        return $null
-    }
-
     $path = Get-UniqueMessageTraceExportPath -BaseName $BaseName
+    $coveragePath = [IO.Path]::ChangeExtension($path, 'coverage.csv')
+    $complete = $SearchResult.Complete -and @($coverage | Where-Object { $_.DetailStatus -in @('Failed', 'NotRequested') }).Count -eq 0
     $auditTarget = New-MessageTraceAuditTarget -Criteria $Criteria
     try {
-        @($rows.ToArray()) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+        Export-ToolkitEvidenceCsv -LiteralPath $path -Rows $rows.ToArray() -Columns @(
+            'EventTimeLocal','EventTimeUtc','LocalTimeZone','Event','Action','Detail','Data','SenderAddress','SenderFilterType',
+            'RecipientAddress','Subject','MessageId','MessageTraceId','ExportedAtLocal','ExportedAtUtc')
+        Export-ToolkitEvidenceCsv -LiteralPath $coveragePath -Rows $coverage.ToArray() -Columns @(
+            'MessageTraceId','MessageId','RecipientAddress','WindowStartUtc','WindowEndUtc','SearchComplete','DetailStatus',
+            'EventCount','LastEvent','LastEventUtc','Error','SearchIncompleteReason')
     }
     catch {
         $message = Get-ExceptionText -ErrorRecord $_
@@ -3896,14 +4209,16 @@ function Export-MessageTraceDetails {
         throw
     }
 
-    Write-AuditRecord -Action 'ExportMessageTraceDetails' -Target $auditTarget -Result 'Success' -Verified $true -Details ("Path={0}; EventRowCount={1}" -f $path, $rows.Count)
-    Write-Host ("Detail export created: {0}" -f $path) -ForegroundColor Green
+    Write-AuditRecord -Action 'ExportMessageTraceDetails' -Target $auditTarget -Result $(if ($complete) { 'Success' } else { 'Partial' }) -Verified $complete -Details ("Scope={0}; EventRowCount={1}; SearchComplete={2}" -f $coverage.Count, $rows.Count, $SearchResult.Complete)
+    Write-Host ("Detail events: {0}; coverage: {1}" -f $path, $coveragePath)
+    if (-not $complete) { Write-Warning 'Partial collection. Review both search completeness and per-recipient detail status.' }
     return $path
 }
 function Invoke-MessageTraceBulkDetailRetrieval {
     param(
-        [Parameter(Mandatory = $true)][object[]]$Results,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Results,
         [Parameter(Mandatory = $true)]$Criteria,
+        [Parameter(Mandatory = $true)]$SearchResult,
         [Parameter(Mandatory = $true)][hashtable]$DetailCache
     )
 
@@ -3911,7 +4226,7 @@ function Invoke-MessageTraceBulkDetailRetrieval {
         Write-Warning ("Bulk detail retrieval is limited to {0} trace results. Narrow the search or retrieve individual message details." -f $script:MessageTraceBulkDetailLimit)
         return $false
     }
-    if (-not (Confirm-Action -Prompt ("Retrieve detailed events for {0} message trace result(s)? This requires up to {0} additional Exchange requests" -f $Results.Count) -Default No)) {
+    if (-not (Confirm-Action -Prompt ("Retrieve or retry details for {0} scoped trace result(s)? Transient errors may require additional requests" -f $Results.Count) -Default No)) {
         Write-Host 'Cancelled.' -ForegroundColor Yellow
         return $false
     }
@@ -3919,26 +4234,21 @@ function Invoke-MessageTraceBulkDetailRetrieval {
     $failedCount = 0
     for ($index = 0; $index -lt $Results.Count; $index++) {
         $trace = $Results[$index]
-        $key = Get-MessageTraceResultKey -Trace $trace
-        if ($DetailCache.ContainsKey($key)) {
-            continue
-        }
-
+        if ($null -eq $trace) { continue }
         Write-Progress -Activity 'Retrieving message trace details' -Status ("Message {0} of {1}" -f ($index + 1), $Results.Count) -PercentComplete ((($index + 1) / $Results.Count) * 100)
-        try {
-            $DetailCache[$key] = @(Get-MessageTraceDetailEvents -Trace $trace)
-        }
-        catch {
+        $entry = Get-CachedMessageTraceDetail $trace $SearchResult $DetailCache -RetryFailed
+        if ($entry.Status -eq 'Failed') {
             $failedCount++
-            Write-Warning ("Could not retrieve details for trace {0}: {1}" -f (ConvertTo-PlainString (Get-SafeProperty -InputObject $trace -Name 'MessageTraceId')), (Get-ExceptionText -ErrorRecord $_))
+            Write-Warning $entry.Error
         }
     }
     Write-Progress -Activity 'Retrieving message trace details' -Completed
 
     $auditTarget = New-MessageTraceAuditTarget -Criteria $Criteria
-    $result = if ($failedCount -eq 0) { 'Success' } else { 'Partial' }
-    Write-AuditRecord -Action 'RetrieveBulkMessageTraceDetails' -Target $auditTarget -Result $result -Verified ($failedCount -eq 0) -Details ("Requested={0}; Failed={1}; Cached={2}" -f $Results.Count, $failedCount, $DetailCache.Count)
-    return ($DetailCache.Count -gt 0)
+    $complete = $failedCount -eq 0 -and $SearchResult.Complete
+    $result = if ($complete) { 'Success' } else { 'Partial' }
+    Write-AuditRecord -Action 'RetrieveBulkMessageTraceDetails' -Target $auditTarget -Result $result -Verified $complete -Details ("Requested={0}; Failed={1}; SearchComplete={2}" -f $Results.Count, $failedCount, $SearchResult.Complete)
+    return $true
 }
 function Invoke-MessageTraceExportMenu {
     param(
@@ -3955,7 +4265,7 @@ function Invoke-MessageTraceExportMenu {
         Write-Host '[1] Export trace summary'
         Write-Host '[2] Export selected message details'
         Write-Host '[3] Export summary and all details already retrieved'
-        Write-Host '[4] Retrieve and export details for all results'
+        Write-Host '[4] Retrieve or retry details for the current result scope, then export coverage and events'
         Show-ToolkitNavigationOptions -Service Exchange
 
         switch ((Read-Host 'Selection').Trim()) {
@@ -3968,21 +4278,17 @@ function Invoke-MessageTraceExportMenu {
                     Write-Warning 'Select and view a trace result before exporting its detailed events.'
                     continue
                 }
-                Export-MessageTraceDetails -Results @($LastSelectedTrace) -Criteria $Criteria -DetailCache $DetailCache -BaseName 'MessageTrace-Selected-Details' | Out-Null
+                Export-MessageTraceDetails -Results @($LastSelectedTrace) -Criteria $Criteria -SearchResult $SearchResult -DetailCache $DetailCache -BaseName 'MessageTrace-Selected-Details' | Out-Null
                 return
             }
             '3' {
-                if ($DetailCache.Count -eq 0) {
-                    Write-Warning 'No detailed events have been retrieved yet. Select a trace result first.'
-                    continue
-                }
                 Export-MessageTraceSummary -Results $Results -Criteria $Criteria -SearchComplete $SearchResult.Complete | Out-Null
-                Export-MessageTraceDetails -Results $Results -Criteria $Criteria -DetailCache $DetailCache | Out-Null
+                Export-MessageTraceDetails -Results $Results -Criteria $Criteria -SearchResult $SearchResult -DetailCache $DetailCache | Out-Null
                 return
             }
             '4' {
-                if (Invoke-MessageTraceBulkDetailRetrieval -Results $Results -Criteria $Criteria -DetailCache $DetailCache) {
-                    Export-MessageTraceDetails -Results $Results -Criteria $Criteria -DetailCache $DetailCache -BaseName 'MessageTrace-All-Details' | Out-Null
+                if (Invoke-MessageTraceBulkDetailRetrieval -Results $Results -Criteria $Criteria -SearchResult $SearchResult -DetailCache $DetailCache) {
+                    Export-MessageTraceDetails -Results $Results -Criteria $Criteria -SearchResult $SearchResult -DetailCache $DetailCache -BaseName 'MessageTrace-Scoped-Details' | Out-Null
                     return
                 }
             }
@@ -4031,11 +4337,19 @@ function Invoke-MessageTraceResultsMenu {
             Write-Host ''
         }
 
-        Write-Host ("Showing {0}-{1} of {2} results. The newest result is at the bottom of the final page." -f ($startIndex + 1), ($endIndex + 1), $results.Count) -ForegroundColor Yellow
+        if ($results.Count) {
+            Write-Host ("Showing {0}-{1} of {2} scoped results. The newest result is at the bottom of the final page." -f ($startIndex + 1), ($endIndex + 1), $results.Count) -ForegroundColor Yellow
+        }
+        else { Write-Host 'No rows match this filter; clear it to return to the original search.' }
+        if ($lastSelectedTrace) { Write-Host ("Selected recipient: {0}; trace {1}" -f $lastSelectedTrace.RecipientAddress, $lastSelectedTrace.MessageTraceId) }
         Write-Host 'Enter a result number to view delivery details.'
         if ($pageIndex -lt ($pageCount - 1)) { Write-Host '[N] Next/newer page' }
         if ($pageIndex -gt 0) { Write-Host '[P] Previous/older page' }
-        Write-Host '[E] Export results'
+        Write-Host '[F] Filter existing results by recipient and/or status'
+        Write-Host '[U] Clear results filter'
+        Write-Host '[I] Investigate the selected recipient (mailbox forwarding and optional rules)'
+        Write-Host '[C] Export the selected trace case summary (no additional live reads)'
+        Write-Host '[E] Export results in the current scope'
         Write-Host '[R] New search'
         Show-ToolkitNavigationOptions -Service Exchange -BackLabel 'Message trace menu'
 
@@ -4049,7 +4363,34 @@ function Invoke-MessageTraceResultsMenu {
             continue
         }
         if ($selection -ieq 'E') {
+            if (-not $results.Count) { continue }
             Invoke-MessageTraceExportMenu -Results $results -Criteria $Criteria -SearchResult $SearchResult -DetailCache $detailCache -LastSelectedTrace $lastSelectedTrace
+            continue
+        }
+        if ($selection -in @('F','U')) {
+            if ($selection -ieq 'F') {
+                $recipientFilter = (Read-Host 'Exact recipient address (Enter for any, 0 to cancel)').Trim()
+                if ($recipientFilter -eq '0') { continue }
+                if ($recipientFilter -eq '00') { Invoke-CurrentServiceHome }
+                $statusFilter = (Read-Host 'Exact trace status (Enter for any, 0 to cancel)').Trim()
+                if ($statusFilter -eq '0') { continue }
+                if ($statusFilter -eq '00') { Invoke-CurrentServiceHome }
+                $results = @(Select-MessageTraceScope $SearchResult.Results $recipientFilter $statusFilter)
+            }
+            else { $results = @($SearchResult.Results) }
+            $pageCount = [Math]::Max(1, [int][Math]::Ceiling($results.Count / [double]$pageSize))
+            $pageIndex = $pageCount - 1
+            $lastSelectedTrace = $null
+            continue
+        }
+        if ($selection -in @('I','C')) {
+            if (-not $lastSelectedTrace) { Write-Warning 'Select a displayed row first.'; continue }
+            $sections = @(Get-ExchangeSelectedTraceSections -SearchResult $SearchResult -Selection @($lastSelectedTrace) `
+                -Recipient $lastSelectedTrace.RecipientAddress -DetailCache $detailCache)
+            if ($selection -ieq 'I') {
+                Invoke-ExchangeMailboxInvestigation -Recipient $lastSelectedTrace.RecipientAddress -TraceSections $sections
+            }
+            else { Export-ExchangeInvestigation -Kind 'DeliveryCase' -Recipient $lastSelectedTrace.RecipientAddress -Sections $sections | Out-Null }
             continue
         }
         if ($selection -ieq 'R') {
@@ -4062,17 +4403,17 @@ function Invoke-MessageTraceResultsMenu {
             Invoke-ToolkitNavigation -Destination ExchangeHome
         }
         $selectionNumber = 0
-        if ([int]::TryParse($selection, [ref]$selectionNumber) -and $selectionNumber -ge 1 -and $selectionNumber -le $results.Count) {
+        if ([int]::TryParse($selection, [ref]$selectionNumber) -and $selectionNumber -ge ($startIndex + 1) -and $selectionNumber -le ($endIndex + 1)) {
             $lastSelectedTrace = $results[$selectionNumber - 1]
             try {
-                Show-MessageTraceDetail -Trace $lastSelectedTrace -Criteria $Criteria -DetailCache $detailCache
+                Show-MessageTraceDetail -Trace $lastSelectedTrace -Criteria $Criteria -SearchResult $SearchResult -DetailCache $detailCache
             }
             catch {
                 Write-Host ("Detail lookup failed: {0}" -f (Get-MessageTraceFriendlyError -ErrorRecord $_)) -ForegroundColor Red
             }
             continue
         }
-        Write-Warning ("Enter 0, E, R, a displayed navigation letter, or a result number from 1 through {0}." -f $results.Count)
+        Write-Warning 'Enter a displayed row number or one of the displayed actions.'
     }
 }
 function Invoke-MessageTraceMenu {
@@ -4090,6 +4431,7 @@ function Invoke-MessageTraceMenu {
         Write-Host 'Targeted searches'
         Write-Host '[4] Search by Internet Message-ID'
         Write-Host '[5] Advanced search'
+        Write-Host '[6] Search by Exchange trace ID'
         Write-Host ''
         Show-ToolkitNavigationOptions -Service Exchange -BackLabel 'Exchange Online administration'
 
@@ -4099,10 +4441,11 @@ function Invoke-MessageTraceMenu {
             '3' { 'Between' }
             '4' { 'MessageId' }
             '5' { 'Advanced' }
+            '6' { 'TraceId' }
             '0' { return }
             '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
             default {
-                Write-Warning 'Enter a number from 0 through 5.'
+                Write-Warning 'Enter a number from 0 through 6.'
                 ''
             }
         }
@@ -5166,6 +5509,42 @@ function Invoke-CalendarPermissionUserChange {
         Set-CalendarPermissionSafe -Target $Target -Subject $subject -Present $false
     }
 }
+function Get-MailboxForwardingSummary {
+    param($Mailbox)
+    $address = ConvertTo-PlainString (Get-SafeProperty $Mailbox 'ForwardingAddress')
+    $smtpAddress = ConvertTo-PlainString (Get-SafeProperty $Mailbox 'ForwardingSmtpAddress')
+    $source = 'None'
+    $destination = ''
+    $warningText = ''
+    if ($address) {
+        $source = 'ForwardingAddress'
+        $destination = $address
+        try {
+            $reference = ConvertTo-PlainString (Get-SafeProperty (Get-SafeProperty $Mailbox 'ForwardingAddress') 'DistinguishedName')
+            if (-not $reference) { $reference = $address }
+            $resolved = Get-ExactExchangeRecipient -Identity $reference -Live
+            $smtp = ConvertTo-PlainString (Get-SafeProperty $resolved 'PrimarySmtpAddress')
+            if ($smtp) { $destination = $smtp }
+            else { $warningText = 'The configured internal forwarding reference did not resolve to a unique SMTP address.' }
+        }
+        catch { $warningText = 'The configured internal forwarding reference could not be read: ' + (Protect-EvidenceError (Get-ExceptionText $_)) }
+    }
+    elseif ($smtpAddress) {
+        $source = 'ForwardingSmtpAddress'
+        $destination = $smtpAddress
+    }
+    elseif (-not $Mailbox -or -not $Mailbox.PSObject.Properties['ForwardingAddress'] -or
+        -not $Mailbox.PSObject.Properties['ForwardingSmtpAddress']) {
+        $source = 'Unknown'
+        $warningText = 'Exchange did not expose both forwarding properties.'
+    }
+    return [pscustomobject][ordered]@{
+        ForwardingAddress = $address; ForwardingSmtpAddress = $smtpAddress; ForwardingSource = $source
+        ForwardingDestination = $destination
+        DeliverToMailboxAndForward = Get-SafeProperty $Mailbox 'DeliverToMailboxAndForward'
+        Warning = $warningText
+    }
+}
 function Get-RecipientInspectorData {
     param([Parameter(Mandatory = $true)]$Target)
 
@@ -5244,12 +5623,14 @@ function Get-RecipientInspectorData {
         }
     }
 
-    $forwardingAddress = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'ForwardingAddress')
-    $forwardingSmtpAddress = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'ForwardingSmtpAddress')
-    $forwardingDestination = if ($forwardingSmtpAddress) { $forwardingSmtpAddress } else { $forwardingAddress }
+    $isMailbox = $Target.Type -in @('UserMailbox', 'SharedMailbox')
+    $forwarding = if ($isMailbox) { Get-MailboxForwardingSummary -Mailbox $recipient }
+    if ($forwarding -and $forwarding.Warning) {
+        Write-Warning $forwarding.Warning
+        [void]$collectionWarnings.Add($forwarding.Warning)
+    }
     $autoReplyState = ConvertTo-PlainString (Get-SafeProperty -InputObject $automaticReplies -Name 'AutoReplyState')
     $isDirSynced = Test-BooleanTrue (Get-SafeProperty -InputObject $recipient -Name 'IsDirSynced' -DefaultValue $false)
-    $isMailbox = $Target.Type -in @('UserMailbox', 'SharedMailbox')
     $isSharedMailbox = $Target.Type -eq 'SharedMailbox'
     $isExchangeGroup = $Target.Type -in @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup')
 
@@ -5269,8 +5650,11 @@ function Get-RecipientInspectorData {
         MaxSendSize                          = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'MaxSendSize')
         MaxReceiveSize                       = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'MaxReceiveSize')
         RecipientLimits                      = ConvertTo-PlainString (Get-SafeProperty -InputObject $recipient -Name 'RecipientLimits')
-        ForwardingDestination                = $forwardingDestination
-        DeliverToMailboxAndForward           = if ($isMailbox) { Test-BooleanTrue (Get-SafeProperty -InputObject $recipient -Name 'DeliverToMailboxAndForward' -DefaultValue $false) } else { '' }
+        ForwardingDestination                = Get-SafeProperty $forwarding 'ForwardingDestination' ''
+        ForwardingAddress                    = Get-SafeProperty $forwarding 'ForwardingAddress' ''
+        ForwardingSmtpAddress                = Get-SafeProperty $forwarding 'ForwardingSmtpAddress' ''
+        ForwardingSource                     = Get-SafeProperty $forwarding 'ForwardingSource' ''
+        DeliverToMailboxAndForward           = Get-SafeProperty $forwarding 'DeliverToMailboxAndForward'
         AutomaticReplyState                  = $autoReplyState
         AutomaticReplyStartLocal             = ConvertTo-PlainString (Get-SafeProperty -InputObject $automaticReplies -Name 'StartTime')
         AutomaticReplyEndLocal               = ConvertTo-PlainString (Get-SafeProperty -InputObject $automaticReplies -Name 'EndTime')
@@ -6145,13 +6529,18 @@ function Get-ReverseDelegationCalendarAssignments {
 function Export-ReverseDelegationAssignments {
     param(
         [Parameter(Mandatory = $true)]$Target,
-        [Parameter(Mandatory = $true)][object[]]$Rows
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Rows,
+        [bool]$IncludeFullAccess = $false,
+        [bool]$IncludeCalendars = $false
     )
 
     Initialize-OutputDirectories
     $safeName = ConvertTo-SafeFileName -Value $Target.Identity
-    $path = Join-Path $script:ExportDirectory ('ReverseDelegation-{0}-{1}.csv' -f $safeName, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    $exportRows = @($Rows | ForEach-Object {
+    $path = Get-UniqueMessageTraceExportPath -BaseName ("ReverseDelegation-$safeName")
+    $reasons = @($script:ReverseDelegationPartialReasons | ForEach-Object { Protect-EvidenceError $_ })
+    if (-not $IncludeFullAccess) { $reasons += 'Full Access scan skipped.' }
+    if (-not $IncludeCalendars) { $reasons += 'Calendar scan skipped.' }
+    $exportRows = @($Rows | Where-Object { $null -ne $_ } | ForEach-Object {
         [pscustomobject][ordered]@{
             DelegateDisplayName    = $Target.DisplayName
             DelegateIdentity       = $Target.Identity
@@ -6163,23 +6552,27 @@ function Export-ReverseDelegationAssignments {
             AccessRights           = $_.AccessRights
             SharingPermissionFlags = $_.SharingPermissionFlags
             Source                 = $_.Source
-            SearchComplete         = ($script:ReverseDelegationPartialReasons.Count -eq 0)
-            PartialWarningCount    = $script:ReverseDelegationPartialReasons.Count
+            SearchComplete         = ($reasons.Count -eq 0)
+            PartialWarningCount    = $reasons.Count
             ExportedAtLocal        = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz')
             ExportedAtUtc          = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')
+            FullAccessIncluded     = $IncludeFullAccess
+            CalendarsIncluded      = $IncludeCalendars
+            PartialReasons         = $reasons -join '; '
         }
     })
     if ($exportRows.Count -eq 0) {
         $exportRows = @([pscustomobject][ordered]@{
             DelegateDisplayName = $Target.DisplayName; DelegateIdentity = $Target.Identity; DelegateObjectId = $Target.ObjectId
             AssignmentType = ''; ResourceDisplayName = ''; ResourceIdentity = ''; ResourceType = ''; AccessRights = ''
-            SharingPermissionFlags = ''; Source = ''; SearchComplete = ($script:ReverseDelegationPartialReasons.Count -eq 0)
-            PartialWarningCount = $script:ReverseDelegationPartialReasons.Count; ExportedAtLocal = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz')
+            SharingPermissionFlags = ''; Source = ''; SearchComplete = ($reasons.Count -eq 0)
+            PartialWarningCount = $reasons.Count; ExportedAtLocal = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz')
             ExportedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')
+            FullAccessIncluded = $IncludeFullAccess; CalendarsIncluded = $IncludeCalendars; PartialReasons = $reasons -join '; '
         })
     }
-    $exportRows | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
-    Write-AuditRecord -Action 'ExportReverseDelegation' -Target $Target -Result 'Success' -Verified $true -Details ("Path={0}; RowCount={1}" -f $path, $Rows.Count)
+    $exportRows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    Write-AuditRecord -Action 'ExportReverseDelegation' -Target $Target -Result $(if ($reasons.Count) { 'Partial' } else { 'Success' }) -Verified ($reasons.Count -eq 0) -Details ("RowCount={0}; FullAccessScan={1}; CalendarScan={2}" -f $Rows.Count, $IncludeFullAccess, $IncludeCalendars)
     Write-Host ("Reverse-delegation export created: {0}" -f $path) -ForegroundColor Green
 }
 function Invoke-ReverseDelegationSearch {
@@ -6204,7 +6597,7 @@ function Invoke-ReverseDelegationSearch {
     Write-Host ''
     Write-Host 'Reverse Exchange assignments' -ForegroundColor Cyan
     if ($uniqueRows.Count -eq 0) {
-        Write-Host 'No direct Exchange assignments were found.' -ForegroundColor Yellow
+        Write-Host 'No direct Exchange assignments were observed in the sections read.' -ForegroundColor Yellow
     }
     else {
         $uniqueRows | Format-Table AssignmentType, ResourceDisplayName, ResourceIdentity, ResourceType, AccessRights -AutoSize | Out-Host
@@ -6213,10 +6606,12 @@ function Invoke-ReverseDelegationSearch {
     if ($partialReasonCount -gt 0) {
         Write-Warning ("The reverse search completed with {0} partial-scan warning(s). Review the warnings and CSV before treating the report as complete." -f $partialReasonCount)
     }
-    $auditResult = if ($partialReasonCount -eq 0) { 'Success' } else { 'PartialSuccess' }
-    Write-AuditRecord -Action 'SearchReverseDelegation' -Target $Target -Result $auditResult -Verified ($partialReasonCount -eq 0) -Details ("RowCount={0}; FullAccessScan={1}; CalendarScan={2}; PartialWarnings={3}" -f $uniqueRows.Count, $includeFullAccess, $includeCalendars, $partialReasonCount)
+    $complete = $partialReasonCount -eq 0 -and $includeFullAccess -and $includeCalendars
+    if (-not $complete) { Write-Warning "Incomplete scope: Full Access included=$includeFullAccess; calendars included=$includeCalendars." }
+    $auditResult = if ($complete) { 'Success' } else { 'PartialSuccess' }
+    Write-AuditRecord -Action 'SearchReverseDelegation' -Target $Target -Result $auditResult -Verified $complete -Details ("RowCount={0}; FullAccessScan={1}; CalendarScan={2}; PartialWarnings={3}" -f $uniqueRows.Count, $includeFullAccess, $includeCalendars, $partialReasonCount)
     if (Confirm-Action -Prompt 'Export these reverse-delegation results to CSV?' -Default Yes) {
-        Export-ReverseDelegationAssignments -Target $Target -Rows $uniqueRows
+        Export-ReverseDelegationAssignments -Target $Target -Rows $uniqueRows -IncludeFullAccess $includeFullAccess -IncludeCalendars $includeCalendars
     }
 }
 function Invoke-UserMailboxPermissionsMenu {
@@ -6272,6 +6667,7 @@ function Invoke-UserMailboxMenu {
         Write-Host 'Access management'
         Write-Host '[3] Manage mailbox and calendar permissions'
         Write-Host '[4] Find this user''s Exchange access'
+        Write-Host '[6] Investigate delivered-but-missing mail'
         Write-Host ''
         Write-Host '[5] Select another Exchange recipient'
         Show-ToolkitNavigationOptions -Service Exchange
@@ -6283,9 +6679,10 @@ function Invoke-UserMailboxMenu {
                 '3' { Invoke-UserMailboxPermissionsMenu -Target $Target }
                 '4' { Invoke-ReverseDelegationSearch -Target $Target }
                 '5' { return 'Back' }
+                '6' { Invoke-ExchangeMailboxInvestigation -Target $Target }
                 '0' { return 'Back' }
                 '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
-                default { Write-Warning 'Enter a number from 0 through 5.' }
+                default { Write-Warning 'Enter a number from 0 through 6.' }
             }
         }
         catch {
@@ -6515,7 +6912,9 @@ function Invoke-ExchangeGroupSenderAccessMenu {
 function Get-ExchangeGroupNodeMembers {
     param(
         [Parameter(Mandatory = $true)][string]$Type,
-        [Parameter(Mandatory = $true)][string]$Identity
+        [Parameter(Mandatory = $true)][string]$Identity,
+        [ValidateSet('Preview','Stored')][string]$DynamicSource = 'Preview',
+        [switch]$SkipUnifiedMemberCounts
     )
 
     $result = [pscustomobject]@{
@@ -6535,6 +6934,17 @@ function Get-ExchangeGroupNodeMembers {
                 })
             }
             'DynamicDistributionGroup' {
+                if ($DynamicSource -eq 'Stored') {
+                    $result.ExpansionMethod = 'DynamicStored'
+                    if (-not (Get-Command Get-DynamicDistributionGroupMember -ErrorAction SilentlyContinue)) {
+                        throw 'Get-DynamicDistributionGroupMember is unavailable in this session. Stored delivery membership was not read.'
+                    }
+                    $result.Message = 'Current stored DDG membership; not historical delivery evidence.'
+                    $result.Members = @(Invoke-ReadWithRetry -Operation "Read stored dynamic group membership for $Identity" -ScriptBlock {
+                        Get-DynamicDistributionGroupMember -Identity $Identity -ResultSize Unlimited -ErrorAction Stop
+                    })
+                    break
+                }
                 $result.ExpansionMethod = 'DynamicPreview'
                 $groups = @(Invoke-ReadWithRetry -Operation "Read dynamic group $Identity" -ScriptBlock {
                     @(Get-DynamicDistributionGroup -Identity $Identity -ErrorAction Stop)
@@ -6571,6 +6981,10 @@ function Get-ExchangeGroupNodeMembers {
                 })
             }
             'GroupMailbox' {
+                if ($SkipUnifiedMemberCounts) {
+                    $result.Message = 'A group mailbox is one delivery target. Member and subscriber links are independent.'
+                    return $result
+                }
                 $result.ExpansionMethod = 'UnifiedGroupLinks'
                 $result.Members = @(Invoke-ReadWithRetry -Operation "Read Microsoft 365 Group member links for $Identity" -ScriptBlock {
                     @(Get-UnifiedGroupLinks -Identity $Identity -LinkType Members -ResultSize Unlimited -ErrorAction Stop)
@@ -6582,6 +6996,7 @@ function Get-ExchangeGroupNodeMembers {
                 return $result
             }
         }
+        $result.Members = @($result.Members | Where-Object { $null -ne $_ })
         $result.MemberCount = $result.Members.Count
     }
     catch {
@@ -6593,7 +7008,12 @@ function Get-ExchangeGroupNodeMembers {
 function Get-ExchangeEffectiveGroupMembers {
     param(
         [Parameter(Mandatory = $true)]$RootGroup,
-        [switch]$IncludeReaders
+        [switch]$IncludeReaders,
+        [switch]$SkipUnifiedMemberCounts,
+        [ValidateSet('Preview','Stored')][string]$DynamicSource = 'Preview',
+        [hashtable]$ReadCache = @{},
+        $SelectedRecipient,
+        [string]$SelectedSmtp
     )
 
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -6601,8 +7021,15 @@ function Get-ExchangeEffectiveGroupMembers {
     $queue.Enqueue([pscustomobject]@{ Recipient = $RootGroup; Parent = $null; ReaderOnly = $false; Key = ''; Path = ''; Depth = 0 })
     $members = New-Object System.Collections.Generic.List[object]
     $memberKeys = New-Object System.Collections.Generic.List[object]
+    $memberParents = New-Object System.Collections.Generic.List[object]
+    $memberExternalAddresses = New-Object System.Collections.Generic.List[string]
+    $selectedPaths = New-Object System.Collections.Generic.List[object]
     $logRows = New-Object System.Collections.Generic.List[object]
-    $groupReads = @{}
+    $unifiedGroups = @{}
+    $selectedId = ConvertTo-PlainString (Get-SafeProperty $SelectedRecipient 'ExternalDirectoryObjectId')
+    $selectedNative = ConvertTo-PlainString (Get-SafeProperty $SelectedRecipient 'Identity')
+    $selectedProjections = @($SelectedSmtp, (ConvertTo-PlainString (Get-SafeProperty $SelectedRecipient 'PrimarySmtpAddress')))
+    $selectedProjections += @(Get-SafeProperty $SelectedRecipient 'EmailAddresses' | Where-Object { "$_" -match '^(?i)smtp:' } | ForEach-Object { "$_".Substring(5) })
     $stats = [pscustomobject]@{
         UniqueRecipients = 0
         ExternalCount    = 0
@@ -6712,8 +7139,12 @@ function Get-ExchangeEffectiveGroupMembers {
                 continue
             }
 
+            $sourceKey = if ($type -eq 'DynamicDistributionGroup') { $DynamicSource }
+                elseif ($isUnified -and $SkipUnifiedMemberCounts) { 'NoLinkRead' }
+                else { 'Current' }
+            $readKey = "$type|$sourceKey|$($node.Key)"
             if (-not $isUnified -and (($deliveryVisited + $deliveryQueued) -ge $script:NestedGroupTraversalLimit)) {
-                $cachedExpansion = if ($groupReads.ContainsKey($node.Key)) { $groupReads[$node.Key] } else { $null }
+                $cachedExpansion = $ReadCache[$readKey]
                 if ($null -eq $cachedExpansion -or $cachedExpansion.Members.Count -gt 0) {
                     $stats.Truncated = $true
                     $logRow.Status = 'Truncated'
@@ -6725,10 +7156,11 @@ function Get-ExchangeEffectiveGroupMembers {
             $stats.GroupsTraversed++
             # Keep live reads only for this report. Replay the same results
             # for additional paths, including a single preview per DDG.
-            if (-not $groupReads.ContainsKey($node.Key)) {
-                $groupReads[$node.Key] = Get-ExchangeGroupNodeMembers -Type $type -Identity $identity
+            if (-not $ReadCache.ContainsKey($readKey)) {
+                $ReadCache[$readKey] = Get-ExchangeGroupNodeMembers -Type $type -Identity $identity -DynamicSource $DynamicSource -SkipUnifiedMemberCounts:$SkipUnifiedMemberCounts
             }
-            $expansion = $groupReads[$node.Key]
+            $expansion = $ReadCache[$readKey]
+            if ($isUnified) { $unifiedGroups[$identity] = $recipient }
             $logRow.ExpansionMethod = $expansion.ExpansionMethod
             $logRow.MemberCount = $expansion.MemberCount
             $logRow.Status = $expansion.Status
@@ -6782,6 +7214,8 @@ function Get-ExchangeEffectiveGroupMembers {
         }
         $members.Add($row)
         $memberKeys.Add($entryKeys.ToArray())
+        $memberParents.Add($node.Parent)
+        $memberExternalAddresses.Add($(if ($isExternal) { $externalAddress -replace '^(?i:smtp:)', '' } else { '' }))
     }
 
     $entryCount = $members.Count
@@ -6825,7 +7259,31 @@ function Get-ExchangeEffectiveGroupMembers {
                     }
                 }
             }
-            $representative.PathCount = $group.Count
+            $isSelected = $false
+            foreach ($index in $group) {
+                if ($SelectedSmtp -and $memberExternalAddresses[$index] -ieq $SelectedSmtp) { $isSelected = $true }
+                foreach ($projection in $memberKeys[$index]) {
+                    $triple = $projection -split '\|', 3
+                    if (($triple[1] -eq 'id' -and $selectedId -and $triple[2] -eq $selectedId) -or
+                        ($triple[1] -eq 'smtp' -and $triple[2] -in $selectedProjections) -or
+                        ($triple[1] -eq 'identity' -and $selectedNative -and $triple[2] -eq $selectedNative)) { $isSelected = $true }
+                }
+            }
+            $distinct = @{}
+            foreach ($index in $group) {
+                # Consolidation already established that the leaves are the same recipient.
+                # Keep one occurrence of each ancestor chain, not each endpoint projection.
+                $ancestorKey = if ($memberParents[$index]) { $memberParents[$index].Path } else { '' }
+                if (-not $distinct.ContainsKey($ancestorKey)) {
+                    $distinct[$ancestorKey] = $true
+                    if ($isSelected -and $representative.Delivery -ne 'ReaderOnly') {
+                        $selectedPaths.Add([pscustomobject][ordered]@{
+                            Path = $members[$index].Path; Depth = $members[$index].Depth; Delivery = $representative.Delivery
+                        })
+                    }
+                }
+            }
+            $representative.PathCount = $distinct.Count
             $consolidated.Add($representative)
         }
         $members = $consolidated
@@ -6855,15 +7313,16 @@ function Get-ExchangeEffectiveGroupMembers {
         Members      = $members.ToArray()
         LogRows      = $logRows.ToArray()
         Stats        = $stats
+        SelectedPaths = @($selectedPaths.ToArray() | Sort-Object Depth, Path)
+        UnifiedTargets = @($unifiedGroups.Values)
     }
 }
 function Export-ExchangeEffectiveGroupMembers {
     param([Parameter(Mandatory = $true)]$Result)
 
     Initialize-OutputDirectories
-    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $memberPath = Join-Path $script:ExportDirectory ('EffectiveGroupRecipients-{0}.csv' -f $timestamp)
-    $logPath = Join-Path $script:ExportDirectory ('EffectiveGroupTraversal-{0}.csv' -f $timestamp)
+    $memberPath = Get-UniqueMessageTraceExportPath -BaseName 'EffectiveGroupRecipients'
+    $logPath = Join-Path $script:ExportDirectory ([IO.Path]::GetFileName($memberPath).Replace('EffectiveGroupRecipients-', 'EffectiveGroupTraversal-'))
 
     if ($Result.Members.Count -gt 0) {
         $Result.Members | Export-Csv -LiteralPath $memberPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
@@ -6935,6 +7394,511 @@ function Invoke-ExchangeGroupExpansionMenu {
     $result = Get-ExchangeEffectiveGroupMembers -RootGroup $group -IncludeReaders:$includeReaders
     Show-ExchangeEffectiveGroupMembers -Result $result
 }
+function New-ExchangeEvidenceSection {
+    param([string]$Section, [string]$Source, [ValidateSet('Complete','Partial','Unavailable','Skipped')][string]$Status,
+        [AllowEmptyCollection()][object[]]$Items = @(), [string]$Reason = '', [datetime]$ObservedAtUtc = [datetime]::UtcNow)
+    return [pscustomobject][ordered]@{
+        Section = $Section; Source = $Source; Status = $Status; ObservedAtUtc = $ObservedAtUtc
+        Items = @($Items | Where-Object { $null -ne $_ }); Reason = Protect-EvidenceError $Reason
+    }
+}
+function Show-ExchangeEvidence {
+    param([object[]]$Sections)
+    foreach ($section in $Sections) {
+        Write-Host ("{0} | {1} | {2} | {3}" -f $section.Section, $section.Source, $section.Status,
+            (Format-MessageTraceLocalTime $section.ObservedAtUtc)) -ForegroundColor Cyan
+        if ($section.Reason) { Write-Host $section.Reason -ForegroundColor Yellow }
+        if ($section.Items.Count) { $section.Items | Format-List | Out-Host }
+        elseif ($section.Status -eq 'Complete') { Write-Host 'No items returned for this scope.' }
+    }
+}
+function Export-ExchangeInvestigation {
+    param([ValidateSet('DeliveryCase','GroupDelivery','ResourceInventory')][string]$Kind,
+        [string]$Recipient, [object[]]$Sections, [string]$Scope = '')
+    $runId = [guid]::NewGuid().ToString()
+    $rows = @(foreach ($section in $Sections) {
+        $items = if ($section.Items.Count) { $section.Items } else { [pscustomobject]@{} }
+        foreach ($item in $items) {
+            [pscustomobject][ordered]@{
+                RunId = $runId; Scope = $Scope; Recipient = $Recipient
+                ObservedAtLocal = Format-MessageTraceLocalTime $section.ObservedAtUtc
+                ObservedAtUtc = $section.ObservedAtUtc.ToString('o')
+                Section = $section.Section; Source = $section.Source; SectionStatus = $section.Status; Reason = $section.Reason
+                MessageTraceId = Get-SafeProperty $item 'MessageTraceId'; MessageId = Get-SafeProperty $item 'MessageId'
+                TraceRecipient = Get-SafeProperty $item 'TraceRecipient'; TraceStatus = Get-SafeProperty $item 'TraceStatus'
+                LastEvent = Get-SafeProperty $item 'LastEvent'; LastEventUtc = Get-SafeProperty $item 'LastEventUtc'
+                Evidence = ConvertTo-Json -InputObject $item -Depth 5 -Compress
+            }
+        }
+    })
+    $path = Get-UniqueMessageTraceExportPath -BaseName "Exchange-$Kind"
+    Export-ToolkitEvidenceCsv -LiteralPath $path -Rows $rows -Columns @(
+        'RunId','Scope','Recipient','ObservedAtLocal','ObservedAtUtc','Section','Source','SectionStatus','Reason',
+        'MessageTraceId','MessageId','TraceRecipient','TraceStatus','LastEvent','LastEventUtc','Evidence')
+    Write-Host ("Selected evidence exported: {0}" -f $path)
+    return $path
+}
+function Write-ExchangeInvestigationAudit {
+    param([string]$Action, [string]$Identity, [object[]]$Sections, [string]$Scope)
+    $statuses = @($Sections | Group-Object Status | ForEach-Object { '{0}={1}' -f $_.Name, $_.Count })
+    $incomplete = @($Sections | Where-Object Status -in @('Partial','Unavailable')).Count -gt 0
+    $target = [pscustomobject]@{ Identity = $Identity; Type = 'ReadOnlyInvestigation' }
+    try {
+        Write-AuditRecord -Action $Action -Target $target -Result $(if ($incomplete) { 'Partial' } else { 'Success' }) `
+            -Verified (-not $incomplete) -Details ("Scope={0}; Sections={1}" -f $Scope, ($statuses -join ';'))
+    }
+    catch { Write-Warning ('Could not append the investigation audit: ' + (Protect-EvidenceError (Get-ExceptionText $_))) }
+}
+function Select-MessageTraceScope {
+    param([AllowEmptyCollection()][object[]]$Rows, [string]$Recipient, [string]$Status)
+    $Rows | Where-Object {
+        $null -ne $_ -and (-not $Recipient -or (Get-SafeProperty $_ 'RecipientAddress') -ieq $Recipient) -and
+        (-not $Status -or (Get-SafeProperty $_ 'Status') -ieq $Status)
+    }
+}
+function Get-ExchangeSelectedTraceSections {
+    param($SearchResult, [AllowEmptyCollection()][object[]]$Selection = @(), [string]$Recipient,
+        [hashtable]$DetailCache = @{}, [switch]$CollectDetails)
+    $scope = @(Select-MessageTraceScope $Selection $Recipient '')
+    $source = 'Get-MessageTraceV2 / Get-MessageTraceDetailV2'
+    if (-not $SearchResult) {
+        return (New-ExchangeEvidenceSection 'Selected message events' $source 'Skipped' -Reason 'No historical message selected. Delivery unconfirmed.')
+    }
+    if (-not $scope.Count) {
+        $status = if ($SearchResult.Complete) { 'Complete' } else { 'Partial' }
+        $reason = "No matching selected trace row for $Recipient. Delivery unconfirmed."
+        if (-not $SearchResult.Complete) { $reason += ' ' + $SearchResult.IncompleteReason }
+        return (New-ExchangeEvidenceSection 'Selected message events' $source $status -Reason $reason)
+    }
+    $result = if ($SearchResult.Complete) { 'Complete' } else { 'Partial' }
+    $reasons = @()
+    if (-not $SearchResult.Complete) { $reasons += $SearchResult.IncompleteReason }
+    $items = @(foreach ($trace in $scope) {
+        $key = Get-MessageTraceDetailKey $trace $SearchResult
+        $entry = if ($CollectDetails) { Get-CachedMessageTraceDetail $trace $SearchResult $DetailCache }
+            else { $DetailCache[$key] }
+        if (-not $entry -or $entry.Status -eq 'Failed') {
+            $result = 'Partial'
+            $reasons += if ($entry) { $entry.Error } else { 'Delivery event detail was not requested.' }
+        }
+        $events = if ($entry) { @($entry.Events) }
+        $events = @($events | Where-Object { $null -ne $_ })
+        $last = if ($events.Count) { $events[-1] }
+        $time = if ($last) { Get-MessageTraceDetailUtc $last } else { [datetime]::MinValue }
+        $delivery = if (@($events | Where-Object { (Get-SafeProperty $_ 'Event') -eq 'DELIVER' }).Count) {
+            'Mailbox delivery event observed for this trace and address; reading and group path are not established.'
+        } else { 'Delivery unconfirmed by the selected events.' }
+        [pscustomobject][ordered]@{
+            MessageTraceId = Get-SafeProperty $trace 'MessageTraceId'; MessageId = Get-SafeProperty $trace 'MessageId'
+            TraceRecipient = Get-SafeProperty $trace 'RecipientAddress'; TraceStatus = Get-SafeProperty $trace 'Status'
+            Sender = Get-SafeProperty $trace 'SenderAddress'; SearchComplete = $SearchResult.Complete
+            DetailStatus = if ($entry) { $entry.Status } else { 'NotRequested' }
+            DetailObservedAtUtc = if ($entry) { $entry.ObservedAtUtc.ToString('o') }
+            EventCount = $events.Count; Events = @($events | ForEach-Object { Get-SafeProperty $_ 'Event' }) -join ' > '
+            LastEvent = Get-SafeProperty $last 'Event'
+            LastEventUtc = if ($time -ne [datetime]::MinValue) { $time.ToString('o') }
+            Finding = $delivery
+        }
+    })
+    return (New-ExchangeEvidenceSection 'Selected message events' $source $result -Items $items -Reason ($reasons -join '; '))
+}
+function Read-ExchangeTraceCaseRow {
+    param([AllowEmptyCollection()][object[]]$Rows, [string]$Label)
+    if (-not $Rows.Count) { return }
+    Write-Host "$Label (select explicitly)"
+    for ($index = 0; $index -lt $Rows.Count; $index++) {
+        $row = $Rows[$index]
+        Write-Host ("[{0}] {1} | {2} -> {3} | {4} | {5} | {6}" -f ($index+1), (Format-MessageTraceLocalTime (Get-MessageTraceReceivedUtc $row)),
+            $row.SenderAddress, $row.RecipientAddress, $row.Status, $row.MessageTraceId, $row.MessageId)
+    }
+    $selection = (Read-Host 'Select a trace row, 0 to skip').Trim()
+    if ($selection -eq '00') { Invoke-CurrentServiceHome }
+    $number = 0
+    if ($selection -eq '0') { return }
+    if ([int]::TryParse($selection, [ref]$number) -and $number -ge 1 -and $number -le $Rows.Count) { return $Rows[$number-1] }
+    Write-Warning 'No valid trace row selected; no detail query was performed.'
+}
+function Invoke-ExchangeGroupTracePivot {
+    param([string]$Group, [string]$Recipient, [string]$Sender)
+    $source = 'Get-MessageTraceV2 / Get-MessageTraceDetailV2'
+    if (-not (Get-Command Get-MessageTraceV2 -ErrorAction SilentlyContinue)) {
+        return (New-ExchangeEvidenceSection 'Selected message events' $source 'Unavailable' -Reason 'Message Trace V2 is unavailable. Delivery unconfirmed.')
+    }
+    $key = (Read-Host 'Exchange trace GUID (preferred for large sends) or full Internet Message-ID; 0 to skip').Trim()
+    if ($key -eq '00') { Invoke-CurrentServiceHome }
+    if (-not $key -or $key -eq '0') { return (Get-ExchangeSelectedTraceSections -Recipient $Recipient) }
+    $period = Read-MessageTracePeriod
+    if (-not $period) { return (Get-ExchangeSelectedTraceSections -Recipient $Recipient) }
+    $parsedId = [guid]::Empty
+    $isTraceId = [guid]::TryParse($key, [ref]$parsedId)
+    if (-not (Confirm-Action -Prompt 'Run a time-bounded trace for only the selected group and recipient?' -Default No)) {
+        return (Get-ExchangeSelectedTraceSections -Recipient $Recipient)
+    }
+    $searches = @{}
+    foreach ($address in @($Group,$Recipient) | Select-Object -Unique) {
+        $criteria = [pscustomobject]@{
+            StartUtc = $period.StartUtc; EndUtc = $period.EndUtc; SenderAddress = $Sender; RecipientAddress = $address
+            MessageTraceId = if ($isTraceId) { $parsedId.ToString() } else { '' }
+            MessageId = if ($isTraceId) { '' } else { $key }
+            Subject = ''; SubjectFilterType = ''; Status = ''; FromIP = ''; ToIP = ''
+        }
+        try { $searches[$address] = @{ Search = Invoke-MessageTraceSearch $criteria; Error = '' } }
+        catch { $searches[$address] = @{ Search = $null; Error = Get-ExceptionText $_ } }
+    }
+    $matching = @(foreach ($address in @($Group,$Recipient) | Select-Object -Unique) {
+        if ($searches[$address].Search) { Select-MessageTraceScope $searches[$address].Search.Results $address '' }
+    })
+    # Do not offer thousands of unqualified candidates from a broad/ambiguous message ID.
+    if ($matching.Count -gt 100) {
+        return (New-ExchangeEvidenceSection 'Selected message events' $source 'Partial' -Reason 'More than 100 candidates. Use a narrower interval or the Exchange trace ID. Delivery unconfirmed.')
+    }
+    $selected = Read-ExchangeTraceCaseRow -Rows $matching -Label 'Historical message and recipient'
+    $detailCache = @{}
+    foreach ($address in @($Group,$Recipient) | Select-Object -Unique) {
+        $entry = $searches[$address]
+        if ($entry.Error) {
+            New-ExchangeEvidenceSection "Selected message events ($address)" $source 'Unavailable' -Reason ("Delivery unconfirmed. " + $entry.Error)
+            continue
+        }
+        $selection = @()
+        if ($selected) {
+            $matchingRows = @(Select-MessageTraceScope $entry.Search.Results $address '' | Where-Object {
+                (Get-SafeProperty $_ 'MessageTraceId') -eq $selected.MessageTraceId -and
+                (Get-SafeProperty $_ 'MessageId') -eq $selected.MessageId
+            })
+            if ($address -ieq $selected.RecipientAddress) { $selection = @($selected) }
+            elseif ($matchingRows.Count) {
+                $other = Read-ExchangeTraceCaseRow -Rows $matchingRows -Label "Matching trace rows for $address"
+                if ($other) { $selection = @($other) }
+            }
+        }
+        $section = Get-ExchangeSelectedTraceSections -SearchResult $entry.Search -Selection $selection -Recipient $address -DetailCache $detailCache -CollectDetails
+        $section.Section = "Selected message events ($address)"
+        $section
+    }
+}
+function Get-ExchangeGroupMembershipSection {
+    param($Traversal, [string]$Source)
+    $stats = $Traversal.Stats
+    $issues = @($Traversal.LogRows | Where-Object Status -in @('Error','Unsupported','Truncated'))
+    $partial = $stats.Truncated -or $stats.ErrorNodes -or $stats.UnsupportedNodes
+    $status = if (-not $partial) { 'Complete' }
+        elseif (@($Traversal.LogRows | Where-Object Status -eq 'Success').Count -or $Traversal.SelectedPaths.Count) { 'Partial' }
+        else { 'Unavailable' }
+    $finding = if ($Traversal.SelectedPaths.Count) {
+        if ($partial) { 'Found; other paths unknown' } else { 'Found' }
+    } elseif ($partial) { 'Unknown' } else { 'Not found in current membership' }
+    $rows = @([pscustomobject][ordered]@{
+        Finding = $finding; PathCount = $Traversal.SelectedPaths.Count; CyclesSkipped = $stats.CyclesSkipped
+        GroupVisits = $stats.GroupsTraversed; UniqueDeliveryTargets = $stats.UniqueRecipients; NodeLimit = $script:NestedGroupTraversalLimit
+    }) + $Traversal.SelectedPaths
+    foreach ($branch in @($Traversal.LogRows | Where-Object Type -eq 'DynamicDistributionGroup')) {
+        $prefix = "$($branch.Path) > "
+        $branchPaths = @($Traversal.SelectedPaths | Where-Object { $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+        $branchUnknown = $branch.Status -ne 'Success' -or $stats.Truncated -or @($issues | Where-Object {
+            $_.Path -eq $branch.Path -or $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        }).Count -gt 0
+        $rows += [pscustomobject][ordered]@{
+            DynamicBranch = $branch.Path; Method = $branch.ExpansionMethod; Status = $branch.Status; MembersAtBranch = $branch.MemberCount
+            Recipient = if ($branchPaths.Count -gt 0) { if ($branchUnknown) { 'Found; other paths unknown' } else { 'Yes' } }
+                elseif ($branchUnknown) { 'Unknown' } else { 'No' }
+            Reason = Protect-EvidenceError $branch.Message
+        }
+    }
+    $reason = 'Point-in-time current membership, not historical delivery.'
+    if ($issues.Count) { $reason += ' ' + (($issues | Select-Object -First 3 | ForEach-Object { "$($_.Identity): $($_.Message)" }) -join '; ') }
+    return (New-ExchangeEvidenceSection 'Current membership' $Source $status -Items $rows -Reason $reason)
+}
+function Get-ExchangeGroupSenderControlsSection {
+    param($Group, [string]$Sender)
+    $target = ConvertTo-TargetFromExchangeRecipient $Group -ReadOnly
+    $source = switch ($target.Type) {
+        'DynamicDistributionGroup' { 'Get-DynamicDistributionGroup' }
+        'GroupMailbox' { 'Get-UnifiedGroup' }
+        default { 'Get-DistributionGroup' }
+    }
+    try {
+        if (-not (Get-Command $source -ErrorAction SilentlyContinue)) { throw "$source is not available in this session." }
+        $groups = @(Invoke-ReadWithRetry -Operation 'Read group sender controls' -ScriptBlock {
+            & $source -Identity $target.Identity -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        if ($groups.Count -ne 1) { throw 'No unique live group configuration was returned.' }
+        $fields = @('RequireSenderAuthenticationEnabled','AcceptMessagesOnlyFrom','AcceptMessagesOnlyFromDLMembers',
+            'AcceptMessagesOnlyFromSendersOrMembers','RejectMessagesFrom','RejectMessagesFromDLMembers',
+            'RejectMessagesFromSendersOrMembers','ModerationEnabled','ModeratedBy','BypassModerationFromSendersOrMembers',
+            'BypassModerationFrom','BypassModerationFromDLMembers','BypassNestedModerationEnabled','SendModerationNotifications')
+        $rows = @(foreach ($field in $fields) {
+            if ($groups[0].PSObject.Properties[$field]) {
+                [pscustomobject]@{ Setting = $field; Value = ConvertTo-StringList (Get-SafeProperty $groups[0] $field); SelectedSender = $Sender }
+            }
+        })
+        $status = if ($rows.Count) { if ($rows.Count -eq $fields.Count) { 'Complete' } else { 'Partial' } } else { 'Unavailable' }
+        New-ExchangeEvidenceSection 'Current sender controls' $source $status -Items $rows `
+            -Reason 'Only returned controls are shown. An authentication flag alone does not establish whether the selected sender is allowed or bypasses moderation.'
+    }
+    catch { New-ExchangeEvidenceSection 'Current sender controls' $source 'Unavailable' -Reason (Get-ExceptionText $_) }
+}
+function Get-ExchangeUnifiedRecipientLinks {
+    param($Group, $Recipient, [string]$Address)
+    $target = ConvertTo-TargetFromExchangeRecipient $Group -ReadOnly
+    $id = ConvertTo-PlainString (Get-SafeProperty $Recipient 'ExternalDirectoryObjectId')
+    foreach ($link in @('Members','Subscribers')) {
+        $source = "Get-UnifiedGroupLinks ($link)"
+        try {
+            if (-not (Get-Command Get-UnifiedGroupLinks -ErrorAction SilentlyContinue)) { throw 'Group link reads are unavailable in this session.' }
+            $links = @(Invoke-ReadWithRetry -Operation "Read $link links for $($target.Identity)" -ScriptBlock {
+                Get-UnifiedGroupLinks -Identity $target.Identity -LinkType $link -ResultSize Unlimited -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+            $exists = @($links | Where-Object {
+                $linkId = ConvertTo-PlainString (Get-SafeProperty $_ 'ExternalDirectoryObjectId')
+                if ($id -and $linkId) { $id -ieq $linkId }
+                else { $Address -ieq (ConvertTo-PlainString (Get-SafeProperty $_ 'PrimarySmtpAddress')) }
+            }).Count -gt 0
+            $result = [pscustomobject]@{ GroupMailbox = $target.Identity; Recipient = $Address; Link = $link; Present = $exists }
+            New-ExchangeEvidenceSection 'Current membership' $source 'Complete' -Items @($result) -Reason 'Group mailbox links do not establish historical inbox delivery.'
+        }
+        catch { New-ExchangeEvidenceSection 'Current membership' $source 'Unavailable' -Reason ("$($target.Identity): " + (Get-ExceptionText $_)) }
+    }
+}
+function Invoke-ExchangeGroupDeliveryInvestigation {
+    param($Target)
+    $types = @('MailUniversalDistributionGroup','MailUniversalSecurityGroup','MailNonUniversalGroup','RoomList','DynamicDistributionGroup','GroupMailbox')
+    $group = Get-SafeProperty $Target 'Raw'
+    if (-not $group) {
+        $inputText = (Read-Host 'Group SMTP, GUID, alias or name (0 to cancel)').Trim()
+        if (-not $inputText -or $inputText -eq '0') { return }
+        if ($inputText -eq '00') { Invoke-CurrentServiceHome }
+        $group = Resolve-ExchangeRecipientSearch -SearchText $inputText -AllowedRecipientTypes $types -OperationLabel 'group delivery'
+    }
+    if (-not $group) { Write-Warning 'No supported group was selected.'; return }
+    $groupAddress = ConvertTo-PlainString (Get-SafeProperty $group 'PrimarySmtpAddress')
+    if (-not $groupAddress -or (Get-SafeProperty $group 'RecipientTypeDetails') -notin $types) { throw 'Select a supported group with a primary SMTP address.' }
+    $inputText = (Read-Host 'Recipient SMTP, GUID, alias or name; use smtp:address for an explicit external target (0 to cancel)').Trim()
+    if (-not $inputText -or $inputText -eq '0') { return }
+    if ($inputText -eq '00') { Invoke-CurrentServiceHome }
+    $recipient = $null
+    if ($inputText -match '^(?i:smtp:)(.+)$') {
+        $address = $Matches[1]
+        if (-not (Test-MessageTraceSmtpAddress $address)) { throw 'Supply a complete external SMTP address.' }
+    }
+    else {
+        $recipient = Resolve-ExchangeRecipientSearch -SearchText $inputText -OperationLabel 'delivery recipient'
+        if ($script:ExchangeSearchCancelled) { return }
+        $address = ConvertTo-PlainString (Get-SafeProperty $recipient 'PrimarySmtpAddress')
+        if (-not $address) { Write-Warning 'No recipient selected; use smtp:address for a literal external address.'; return }
+    }
+    $sender = (Read-Host 'Optional sender SMTP; Enter to skip, 0 to cancel').Trim()
+    if ($sender -eq '0') { return }
+    if ($sender -eq '00') { Invoke-CurrentServiceHome }
+    if ($sender -and -not (Test-MessageTraceSmtpAddress $sender)) { throw 'Supply a complete sender SMTP address.' }
+    Write-Host ("Group: {0} | Recipient: {1}" -f $groupAddress, $address)
+    if (-not (Confirm-Action -Prompt "Read current membership (up to $($script:NestedGroupTraversalLimit) delivery nodes per source) and sender controls?" -Default No)) { return }
+    $readCache = @{}
+    $stored = Get-ExchangeEffectiveGroupMembers -RootGroup $group -ReadCache $readCache -DynamicSource Stored `
+        -SkipUnifiedMemberCounts -SelectedRecipient $recipient -SelectedSmtp $address
+    $preview = Get-ExchangeEffectiveGroupMembers -RootGroup $group -ReadCache $readCache -DynamicSource Preview `
+        -SkipUnifiedMemberCounts -SelectedRecipient $recipient -SelectedSmtp $address
+    $sections = @(
+        Get-ExchangeGroupMembershipSection $stored 'Static membership + stored DDG membership'
+        Get-ExchangeGroupMembershipSection $preview 'Static membership + DDG filter preview (not delivery membership)'
+        Get-ExchangeGroupSenderControlsSection $group $sender
+    )
+    $unified = @($stored.UnifiedTargets + $preview.UnifiedTargets | Sort-Object PrimarySmtpAddress -Unique)
+    if ($unified.Count) {
+        if (Confirm-Action -Prompt "Check both Members and Subscribers links for this recipient on $($unified.Count) group mailbox target(s)?" -Default No) {
+            foreach ($mailbox in $unified) { $sections += @(Get-ExchangeUnifiedRecipientLinks $mailbox $recipient $address) }
+        }
+        else { $sections += New-ExchangeEvidenceSection 'Current membership' 'Microsoft 365 Group links' 'Skipped' -Reason 'Members and Subscribers were not requested.' }
+    }
+    if (Confirm-Action -Prompt 'Pivot to a selected historical message in Message Trace V2?' -Default No) {
+        $sections += @(Invoke-ExchangeGroupTracePivot $groupAddress $address $sender)
+    } else { $sections += Get-ExchangeSelectedTraceSections -Recipient $address }
+    $missing = @($sections | Where-Object { $_.Status -ne 'Complete' -or $_.Section -like 'Selected message events*' } |
+        ForEach-Object { [pscustomobject]@{ Evidence = $_.Section; Source = $_.Source; Coverage = $_.Status; Reason = $_.Reason } })
+    $sections += New-ExchangeEvidenceSection 'Missing evidence' 'Scope assessment' 'Complete' -Items $missing `
+        -Reason 'Current membership cannot establish past membership or whether a specific message used a group path. SMTP acceptance, expansion, mailbox delivery and reading are separate.'
+    Show-ExchangeEvidence $sections
+    Write-ExchangeInvestigationAudit 'InvestigateGroupDelivery' $groupAddress $sections 'OneGroupOneRecipient'
+    if (Confirm-Action -Prompt 'Export this selected group delivery case?' -Default No) {
+        Export-ExchangeInvestigation 'GroupDelivery' $address $sections -Scope $groupAddress | Out-Null
+    }
+}
+function Get-ExchangeInboxRuleSection {
+    param([string]$Mailbox, [switch]$IncludeRules)
+    $source = 'Get-InboxRule'
+    if (-not $IncludeRules) { return (New-ExchangeEvidenceSection 'Inbox rules' $source 'Skipped' -Reason 'Rules were not requested.') }
+    $command = Get-Command Get-InboxRule -ErrorAction SilentlyContinue
+    if (-not $command) { return (New-ExchangeEvidenceSection 'Inbox rules' $source 'Unavailable' -Reason 'Get-InboxRule is not exposed in this session.') }
+    $parameters = @{ Mailbox = $Mailbox; ErrorAction = 'Stop' }
+    if ($command.Parameters -and $command.Parameters.ContainsKey('ResultSize')) { $parameters.ResultSize = 'Unlimited' }
+    $status = 'Complete'
+    $reason = 'Enabled rules only, including hidden rules. Configuration at collection time, not evidence these rules acted on a particular message.'
+    $canReadHidden = $command.Parameters -and $command.Parameters.ContainsKey('IncludeHidden')
+    if ($canReadHidden) { $parameters.IncludeHidden = $true }
+    else { $status = 'Partial'; $reason = 'IncludeHidden is unsupported. Only visible enabled rules were requested.' }
+    try {
+        $rules = @(Invoke-ReadWithRetry -Operation 'Read selected mailbox rules' -ScriptBlock { Get-InboxRule @parameters })
+    }
+    catch {
+        $failure = Get-ExceptionText $_
+        if (-not $canReadHidden) { return (New-ExchangeEvidenceSection 'Inbox rules' $source 'Unavailable' -Reason $failure) }
+        $parameters.Remove('IncludeHidden')
+        $status = 'Partial'
+        $reason = "Hidden rule read failed; only visible enabled rules are shown. $failure"
+        try { $rules = @(Invoke-ReadWithRetry -Operation 'Read visible rules for selected mailbox' -ScriptBlock { Get-InboxRule @parameters }) }
+        catch { return (New-ExchangeEvidenceSection 'Inbox rules' $source 'Unavailable' -Reason ("$failure; visible rule read failed: " + (Get-ExceptionText $_))) }
+    }
+    $rows = @(foreach ($rule in @($rules | Where-Object { $null -ne $_ } | Sort-Object Priority)) {
+        $enabled = Get-SafeProperty $rule 'Enabled'
+        if ($null -eq $enabled) { $status = 'Partial'; $reason += ' Some rules did not expose the enabled flag.'; continue }
+        if (-not (Test-BooleanTrue $enabled)) { continue }
+        [pscustomobject][ordered]@{
+            Priority = Get-SafeProperty $rule 'Priority'; Name = ConvertTo-PlainString (Get-SafeProperty $rule 'Name')
+            ForwardTo = ConvertTo-StringList (Get-SafeProperty $rule 'ForwardTo')
+            ForwardAsAttachmentTo = ConvertTo-StringList (Get-SafeProperty $rule 'ForwardAsAttachmentTo')
+            RedirectTo = ConvertTo-StringList (Get-SafeProperty $rule 'RedirectTo')
+            MoveToFolder = ConvertTo-PlainString (Get-SafeProperty $rule 'MoveToFolder')
+            DeleteMessage = Get-SafeProperty $rule 'DeleteMessage'; MarkAsRead = Get-SafeProperty $rule 'MarkAsRead'
+            StopProcessingRules = Get-SafeProperty $rule 'StopProcessingRules'
+        }
+    })
+    if (-not $parameters.ContainsKey('ResultSize') -and $rules.Count -ge 1000 -and $status -eq 'Complete') {
+        $status = 'Partial'
+        $reason += ' The default rule limit may have been reached.'
+    }
+    return (New-ExchangeEvidenceSection 'Inbox rules' $source $status -Items $rows -Reason $reason)
+}
+function Invoke-ExchangeMailboxInvestigation {
+    param($Target, [string]$Recipient, [AllowEmptyCollection()][object[]]$TraceSections = @())
+    if (-not $Target) {
+        if (-not (Test-MessageTraceSmtpAddress $Recipient)) { Write-Warning 'The selected trace has no valid recipient address.'; return }
+        $mailbox = Get-ExactExchangeRecipient -Identity $Recipient -Live
+        if (-not $mailbox -or (Get-SafeProperty $mailbox 'RecipientTypeDetails') -notin @('UserMailbox','SharedMailbox')) {
+            Write-Warning 'The selected recipient did not resolve to one supported mailbox. No forwarding or rules were queried.'
+            return
+        }
+        $Target = ConvertTo-TargetFromExchangeRecipient $mailbox -ReadOnly
+        Write-Host ("Trace recipient: {0}; selected mailbox: {1}" -f $Recipient, $Target.Identity)
+        if (-not (Confirm-Action -Prompt 'Inspect forwarding for this mailbox?' -Default No)) { return }
+    }
+    if ($Target.Type -notin @('UserMailbox','SharedMailbox')) { throw 'Select a user or shared mailbox.' }
+    if (-not $Recipient) { $Recipient = $Target.Identity }
+    $sections = @($TraceSections)
+    try {
+        $mailboxes = @(Invoke-ReadWithRetry -Operation 'Read forwarding for selected mailbox' -ScriptBlock {
+            Get-Mailbox -Identity $Target.Identity -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        if ($mailboxes.Count -ne 1) { throw 'The mailbox did not return a unique live configuration.' }
+        $forwarding = Get-MailboxForwardingSummary $mailboxes[0]
+        $status = if ($forwarding.Warning -or $null -eq $forwarding.DeliverToMailboxAndForward) { 'Partial' } else { 'Complete' }
+        $sections += New-ExchangeEvidenceSection 'Mailbox forwarding' 'Get-Mailbox' $status -Items @($forwarding) `
+            -Reason ("Configuration at collection time, not evidence it acted on the selected message. " + $forwarding.Warning)
+    }
+    catch { $sections += New-ExchangeEvidenceSection 'Mailbox forwarding' 'Get-Mailbox' 'Unavailable' -Reason (Get-ExceptionText $_) }
+    $includeRules = Confirm-Action -Prompt 'Explicitly read enabled Inbox rules, including hidden rules when allowed, for this one mailbox?' -Default No
+    $sections += Get-ExchangeInboxRuleSection -Mailbox $Target.Identity -IncludeRules:$includeRules
+    Show-ExchangeEvidence $sections
+    Write-ExchangeInvestigationAudit 'InvestigateDeliveredButMissing' $Target.Identity $sections 'OneMailbox'
+    if (Confirm-Action -Prompt 'Export this selected mailbox case summary?' -Default No) {
+        Export-ExchangeInvestigation 'DeliveryCase' $Recipient $sections -Scope $Target.Identity | Out-Null
+    }
+}
+function Read-ExchangeResource {
+    $query = (Read-Host 'Room or equipment SMTP, GUID, alias or name (0 to cancel)').Trim()
+    if (-not $query -or $query -eq '0') { return }
+    if ($query -eq '00') { Invoke-CurrentServiceHome }
+    $resource = Resolve-ExchangeRecipientSearch -SearchText $query -AllowedRecipientTypes @('RoomMailbox','EquipmentMailbox') -OperationLabel 'resource inspector'
+    if ($resource) { return (ConvertTo-TargetFromExchangeRecipient $resource -ReadOnly) }
+    if (-not $script:ExchangeSearchCancelled) { Write-Warning 'No resource mailbox selected.' }
+}
+function Get-ExchangeResourceSnapshot {
+    param($Target)
+    if ($Target.Type -notin @('RoomMailbox','EquipmentMailbox')) { throw 'This inspector accepts only room and equipment mailboxes.' }
+    $sections = @(try {
+        $settings = @(Invoke-ReadWithRetry -Operation 'Read selected resource booking behavior' -ScriptBlock {
+            Get-CalendarProcessing -Identity $Target.Identity -ErrorAction Stop
+        } | Where-Object { $null -ne $_ })
+        if ($settings.Count -ne 1) { throw 'No unique booking configuration was returned.' }
+        $fields = @('AutomateProcessing','BookingWindowInDays','MaximumDurationInMinutes','MinimumDurationInMinutes',
+            'AllowConflicts','AllowRecurringMeetings','ConflictPercentageAllowed','MaximumConflictInstances','EnforceSchedulingHorizon',
+            'ScheduleOnlyDuringWorkHours','AllBookInPolicy','BookInPolicy','AllRequestInPolicy','RequestInPolicy',
+            'AllRequestOutOfPolicy','RequestOutOfPolicy','ForwardRequestsToDelegates','ResourceDelegates')
+        $known = @()
+        $rows = @(foreach ($field in $fields) {
+            $property = $settings[0].PSObject.Properties[$field]
+            if ($property) {
+                $known += $field
+                [pscustomobject]@{ Resource = $Target.Identity; Type = $Target.Type; Setting = $field; Value = ConvertTo-StringList $property.Value }
+            }
+        })
+        $status = if (-not $known.Count) { 'Unavailable' } elseif ($known.Count -eq $fields.Count) { 'Complete' } else { 'Partial' }
+        New-ExchangeEvidenceSection 'Booking behavior' 'Get-CalendarProcessing' $status -Items $rows `
+            -Reason $(if ($status -ne 'Complete') { 'Not returned: ' + (@($fields | Where-Object { $_ -notin $known }) -join ', ') } else { '' })
+    }
+    catch { New-ExchangeEvidenceSection 'Booking behavior' 'Get-CalendarProcessing' 'Unavailable' -Reason (Get-ExceptionText $_) })
+    $folder = $null
+    try {
+        $folder = Get-PrimaryCalendarFolder $Target
+        $rows = @(Get-CalendarPermissionEntries -Target $Target -CalendarFolder $folder -IncludeDefaultPrincipals | ForEach-Object {
+            [pscustomobject]@{ Resource = $Target.Identity; Calendar = $folder.FolderPath; Principal = $_.Identity
+                Rights = $_.CalendarAccessRights; Flags = $_.SharingPermissionFlags }
+        })
+        $sections += New-ExchangeEvidenceSection 'Calendar permissions' 'Primary calendar / Get-MailboxFolderPermission' 'Complete' -Items $rows -Reason "Folder: $($folder.FolderPath)."
+    }
+    catch {
+        $sections += New-ExchangeEvidenceSection 'Calendar permissions' 'Primary calendar / Get-MailboxFolderPermission' `
+            $(if ($folder) { 'Partial' } else { 'Unavailable' }) -Reason (Get-ExceptionText $_)
+    }
+    return [pscustomobject]@{ Identity = $Target.Identity; Sections = $sections }
+}
+function Compare-ExchangeResourceSnapshots {
+    param($Left, $Right)
+    for ($index = 0; $index -lt $Left.Sections.Count; $index++) {
+        $a = $Left.Sections[$index]; $b = $Right.Sections[$index]
+        $key = if ($index -eq 0) { 'Setting' } else { 'Principal' }
+        $aMap = @{}; $bMap = @{}
+        foreach ($item in $a.Items) { $aMap[$item.$key] = $item }
+        foreach ($item in $b.Items) { $bMap[$item.$key] = $item }
+        $fields = @($aMap.Keys) + @($bMap.Keys)
+        if (-not $fields.Count) { $fields = @('(coverage)') }
+        foreach ($field in @($fields | Sort-Object -Unique)) {
+            $av = $aMap[$field]; $bv = $bMap[$field]
+            $aText = if ($av) { if ($index -eq 0) { $av.Value } else { "$($av.Rights) | $($av.Flags)" } }
+            $bText = if ($bv) { if ($index -eq 0) { $bv.Value } else { "$($bv.Rights) | $($bv.Flags)" } }
+            $result = if (($index -eq 0 -and (-not $av -or -not $bv)) -or ($index -eq 1 -and ($a.Status -ne 'Complete' -or $b.Status -ne 'Complete'))) { 'Unknown' }
+                elseif ($aText -ieq $bText) { 'Same' } else { 'Different' }
+            [pscustomobject][ordered]@{
+                Section = $a.Section; Field = $field; Left = $aText; Right = $bText; Comparison = $result
+                LeftStatus = $a.Status; RightStatus = $b.Status
+            }
+        }
+    }
+}
+function Invoke-ExchangeResourceInspector {
+    $left = Read-ExchangeResource
+    if (-not $left) { return }
+    $inventory = @(Get-ExchangeResourceSnapshot $left)
+    Show-ExchangeEvidence $inventory[0].Sections
+    Write-ExchangeInvestigationAudit 'InspectResourceMailbox' $left.Identity $inventory[0].Sections 'OneResource'
+    if (Confirm-Action -Prompt 'Compare with a second resource mailbox?' -Default No) {
+        $right = Read-ExchangeResource
+        if ($right) {
+            if (Test-ExchangeRecipientMatch $left $right) { Write-Warning 'Choose a different room or equipment mailbox.' }
+            else {
+                $inventory += Get-ExchangeResourceSnapshot $right
+                Show-ExchangeEvidence $inventory[1].Sections
+                Compare-ExchangeResourceSnapshots $inventory[0] $inventory[1] | Format-Table -AutoSize | Out-Host
+                Write-ExchangeInvestigationAudit 'InspectResourceMailbox' $right.Identity $inventory[1].Sections 'OneResource'
+            }
+        }
+    }
+    if (Confirm-Action -Prompt 'Export the inspected resource mailbox inventory (only this scope)?' -Default No) {
+        $sections = @(foreach ($entry in $inventory) {
+            foreach ($section in $entry.Sections) { $section.Section = "$($section.Section) ($($entry.Identity))"; $section }
+        })
+        Export-ExchangeInvestigation 'ResourceInventory' '' $sections -Scope ($inventory.Identity -join '; ') | Out-Null
+    }
+}
 function Invoke-ExchangeGroupMembershipOwnershipMenu {
     param([Parameter(Mandatory = $true)]$Target)
 
@@ -6996,6 +7960,7 @@ function Invoke-ExchangeGroupMenu {
         Write-Host '[6] Manage email addresses'
         Write-Host ''
         Write-Host '[7] Select another Exchange recipient'
+        Write-Host '[8] Investigate group delivery'
         Show-ToolkitNavigationOptions -Service Exchange
 
         try {
@@ -7007,9 +7972,10 @@ function Invoke-ExchangeGroupMenu {
                 '5' { Invoke-RecipientGalMenu -Target $Target }
                 '6' { Invoke-RecipientEmailAddressMenu -Target $Target }
                 '7' { return 'Back' }
+                '8' { Invoke-ExchangeGroupDeliveryInvestigation -Target $Target }
                 '0' { return 'Back' }
                 '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
-                default { Write-Warning 'Enter a number from 0 through 7.' }
+                default { Write-Warning 'Enter a number from 0 through 8.' }
             }
         }
         catch {
@@ -7070,6 +8036,7 @@ function Invoke-SharedMailboxMenu {
         Write-Host '[6] Manage email addresses'
         Write-Host ''
         Write-Host '[7] Select another Exchange recipient'
+        Write-Host '[8] Investigate delivered-but-missing mail'
         Show-ToolkitNavigationOptions -Service Exchange
 
         try {
@@ -7081,9 +8048,10 @@ function Invoke-SharedMailboxMenu {
                 '5' { Invoke-RecipientGalMenu -Target $Target }
                 '6' { Invoke-RecipientEmailAddressMenu -Target $Target }
                 '7' { return 'Back' }
+                '8' { Invoke-ExchangeMailboxInvestigation -Target $Target }
                 '0' { return 'Back' }
                 '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
-                default { Write-Warning 'Enter a number from 0 through 7.' }
+                default { Write-Warning 'Enter a number from 0 through 8.' }
             }
         }
         catch {
@@ -7267,10 +8235,11 @@ function Get-MailFlowDiagnosticSnapshot {
 function Show-MailFlowDiagnosticSection {
     param(
         [Parameter(Mandatory = $true)][string]$Category,
-        [Parameter(Mandatory = $true)][object[]]$Items,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Items,
         [string]$ErrorMessage = ''
     )
 
+    $Items = @($Items | Where-Object { $null -ne $_ })
     Write-Host ''
     Write-Host $Category -ForegroundColor Cyan
     if ($ErrorMessage) {
@@ -7420,6 +8389,7 @@ function Read-BulkCsvPath {
 
     while ($true) {
         $path = (Read-Host ("CSV path for {0} (0 to cancel)" -f $Purpose)).Trim().Trim('"')
+        if ($path -eq '00') { Invoke-ToolkitNavigation -Destination ExchangeHome }
         if ($path -eq '0') { return '' }
         if (-not $path) {
             Write-Warning 'Enter a CSV path or 0 to cancel.'
@@ -7497,7 +8467,8 @@ function Resolve-ExchangeCsvRecipient {
         [Parameter(Mandatory = $true)][string]$Identity,
         [Parameter(Mandatory = $true)][string[]]$AllowedRecipientTypes,
         [Parameter(Mandatory = $true)][string]$OperationLabel,
-        [switch]$AsTarget
+        [switch]$AsTarget,
+        [hashtable]$GroupAuthorityCache
     )
 
     $search = $Identity.Trim()
@@ -7526,7 +8497,7 @@ function Resolve-ExchangeCsvRecipient {
     }
 
     if ($AsTarget) {
-        $target = ConvertTo-TargetFromExchangeRecipient -Recipient $recipient
+        $target = ConvertTo-TargetFromExchangeRecipient -Recipient $recipient -GroupAuthorityCache $GroupAuthorityCache
         $target.SearchText = $search
         if (-not $target.Supported) {
             throw $target.ReadOnlyReason
@@ -7555,8 +8526,8 @@ function Export-BulkExchangeRows {
     )
 
     Initialize-OutputDirectories
-    $path = Join-Path $script:ExportDirectory ('{0}-{1}.csv' -f $Prefix, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    @($Rows) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+    $path = Get-UniqueMessageTraceExportPath -BaseName $Prefix
+    $Rows | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
     Write-Host ("CSV created: {0}" -f $path) -ForegroundColor Green
     return $path
 }
@@ -7568,16 +8539,57 @@ function Show-BulkExchangePreflight {
 
     Write-Host ''
     Write-Host 'Bulk Exchange preflight' -ForegroundColor Cyan
-    @($Rows) | Select-Object RowNumber, TargetIdentity, SubjectIdentity, Action, Permissions, CurrentState, PlannedChange, Status, Message |
+    $Rows | Select-Object RowNumber, TargetIdentity, SubjectIdentity, Action, Permissions, CurrentState, PlannedChange, Status, Message |
         Format-Table -AutoSize -Wrap | Out-Host
 
-    return Export-BulkExchangeRows -Rows (@($Rows) | Select-Object RowNumber, TargetDisplayName, TargetIdentity, TargetType, SubjectDisplayName, SubjectIdentity, SubjectType, Action, Permissions, AutoMapping, CurrentState, PlannedChange, Status, Message) -Prefix ($Prefix + '-Preflight')
+    return Export-BulkExchangeRows -Rows ($Rows | Select-Object RowNumber, TargetDisplayName, TargetIdentity, TargetType, SubjectDisplayName, SubjectIdentity, SubjectType, Action, Permissions, AutoMapping, CurrentState, PlannedChange, Status, Message) -Prefix ($Prefix + '-Preflight')
+}
+function Get-BulkGroupMemberSnapshot {
+    param($Group, [hashtable]$Cache)
+    $key = Get-BulkRecipientKey $Group
+    if (-not $Cache.ContainsKey($key)) {
+        try {
+            $members = @(Invoke-ReadWithRetry -Operation "Inspect current members of $($Group.Identity)" -ScriptBlock {
+                Get-DistributionGroupMember -Identity $Group.Identity -ResultSize Unlimited -ErrorAction Stop
+            } | Where-Object { $null -ne $_ })
+            $ids = @{}
+            $smtpIndex = @{}
+            foreach ($member in $members) {
+                $id = ConvertTo-PlainString (Get-SafeProperty $member 'ExternalDirectoryObjectId')
+                $smtp = (ConvertTo-PlainString (Get-SafeProperty $member 'PrimarySmtpAddress')).Trim()
+                if (-not $id -and -not $smtp) { throw 'A group member has no usable identity; membership cannot be established safely.' }
+                if ($id) { $ids[$id] = $true }
+                if ($smtp) {
+                    if (-not $smtpIndex.ContainsKey($smtp)) { $smtpIndex[$smtp] = @{ Known = @{}; Unidentified = $false } }
+                    if ($id) { $smtpIndex[$smtp].Known[$id] = $true }
+                    else { $smtpIndex[$smtp].Unidentified = $true }
+                }
+            }
+            $Cache[$key] = @{ Items = $members; Ids = $ids; Smtp = $smtpIndex; Error = $null }
+        }
+        catch {
+            if (Test-ToolkitNavigationException $_) { throw }
+            $Cache[$key] = @{ Error = $_ }
+        }
+    }
+    if ($Cache[$key].Error) { throw $Cache[$key].Error }
+    return $Cache[$key]
+}
+function Test-BulkMemberPresent {
+    param($Snapshot, $Subject)
+    if ($Subject.ObjectId -and $Snapshot.Ids.ContainsKey($Subject.ObjectId)) { return $true }
+    $entry = $Snapshot.Smtp[$Subject.Identity.Trim()]
+    if (-not $entry) { return $false }
+    if ($Subject.ObjectId) { return ($entry.Unidentified -and $entry.Known.Count -eq 0) }
+    if ($entry.Known.Count -gt 1) { throw 'The SMTP address identifies more than one member. Use a stable identity.' }
+    return $true
 }
 function Test-BulkProposedGroupCycle {
-    param([Parameter(Mandatory = $true)]$Rows)
+    param([Parameter(Mandatory = $true)]$Rows, [hashtable]$MemberCache = @{})
 
     $adjacency = @{}
     $groupObjects = @{}
+    $knownSmtp = @{}
     $candidateRows = @($Rows | Where-Object {
         $_.Status -eq 'Ready' -and $_.Action -eq 'Add' -and (Test-StaticMailEnabledGroupType -RecipientType $_.SubjectObject.Type)
     })
@@ -7587,6 +8599,11 @@ function Test-BulkProposedGroupCycle {
         $childKey = Get-BulkRecipientKey -Recipient $row.SubjectObject
         $groupObjects[$parentKey] = $row.TargetObject
         $groupObjects[$childKey] = $row.SubjectObject
+    }
+    foreach ($group in $groupObjects.Values) {
+        if (-not $group.ObjectId -or -not $group.Identity) { continue }
+        if (-not $knownSmtp.ContainsKey($group.Identity)) { $knownSmtp[$group.Identity] = @{} }
+        $knownSmtp[$group.Identity][$group.ObjectId] = Get-BulkRecipientKey $group
     }
 
     # Build the current nested-group graph reachable from every group involved
@@ -7609,10 +8626,7 @@ function Test-BulkProposedGroupCycle {
         if (-not $adjacency.ContainsKey($groupKey)) {
             $adjacency[$groupKey] = New-Object System.Collections.Generic.List[string]
         }
-        $groupIdentity = ConvertTo-PlainString (Get-SafeProperty -InputObject $group -Name 'Identity')
-        $members = Invoke-ReadWithRetry -Operation ("Inspect current nested members of {0}" -f $groupIdentity) -ScriptBlock {
-            @(Get-DistributionGroupMember -Identity $groupIdentity -ResultSize Unlimited -ErrorAction Stop)
-        }
+        $members = (Get-BulkGroupMemberSnapshot -Group $group -Cache $MemberCache).Items
         foreach ($member in $members) {
             $memberType = ConvertTo-PlainString (Get-SafeProperty -InputObject $member -Name 'RecipientTypeDetails')
             if (-not (Test-StaticMailEnabledGroupType -RecipientType $memberType)) { continue }
@@ -7622,6 +8636,12 @@ function Test-BulkProposedGroupCycle {
                 Type     = $memberType
             }
             $memberKey = Get-BulkRecipientKey -Recipient $memberRecord
+            if (-not $memberRecord.ObjectId -and $knownSmtp.ContainsKey($memberRecord.Identity)) {
+                $ids = $knownSmtp[$memberRecord.Identity]
+                if ($ids.Count -gt 1) { throw 'A nested-group projection is ambiguous and could conceal a cycle.' }
+                $memberKey = @($ids.Values)[0]
+                $memberRecord = $groupObjects[$memberKey]
+            }
             if (-not $adjacency[$groupKey].Contains($memberKey)) {
                 $adjacency[$groupKey].Add($memberKey)
             }
@@ -7667,6 +8687,35 @@ function Test-BulkProposedGroupCycle {
 
     return $false
 }
+function Invoke-BulkExchangeGroupApply {
+    param($Batch, $Rows, [ValidateSet('Member','Owner')][string]$Step, [bool]$StopOnFailure)
+    $operation = if ($Step -eq 'Member') { 'ExchangeGroupMembers' } else { 'ExchangeGroupOwners' }
+    $stopped = $false
+    foreach ($item in $Rows) {
+        $present = $item.Action -eq 'Add'
+        $requested = if ($present) { 'Present' } else { 'Absent' }
+        if ($stopped) { $outcome = New-ExchangeChangeOutcome $Step $item.CurrentState $requested $null $null 'NotAttempted' 'Stopped after a previous row.' }
+        else {
+            try {
+                if ($Step -eq 'Member') {
+                    $outcome = Set-ExchangeGroupMemberSafe -Target $item.TargetObject -Subject $item.SubjectObject -Present $present -DeferAudit
+                }
+                else {
+                    $outcome = Set-ExchangeGroupOwnerSafe -Target $item.TargetObject -Subject $item.SubjectObject -Present $present -DeferAudit
+                }
+            }
+            catch { $outcome = New-ExchangeChangeOutcome $Step $item.CurrentState $requested $null $false 'Failed' (Get-ExceptionText $_) }
+        }
+        Add-ToolkitBatchStep -Batch $Batch -RowNumber $item.RowNumber -Operation $operation -Step $Step `
+            -Target $item.TargetObject -Subject $item.SubjectObject -Outcome $outcome -AuditAction ($item.Action + $Step)
+        $row = [ordered]@{ RowNumber = $item.RowNumber; TargetGroup = $item.TargetIdentity }
+        $row[$Step + 'Identity'] = $item.SubjectIdentity
+        $row.Action = $item.Action; $row.Result = $outcome.Result; $row.Verified = $outcome.Verified
+        $row.Message = Protect-EvidenceError $outcome.Reason; $row.CorrelationId = $outcome.CorrelationId; $row.BatchId = $Batch.Id
+        [pscustomobject]$row
+        if ($StopOnFailure -and $outcome.Result -in @('Failed','VerificationFailed')) { $stopped = $true }
+    }
+}
 function Invoke-BulkExchangeGroupMemberImport {
     $csvPath = Read-BulkCsvPath -Purpose 'Exchange group member changes'
     if (-not $csvPath) { return }
@@ -7677,6 +8726,9 @@ function Invoke-BulkExchangeGroupMemberImport {
     Write-Host ("Validating {0} group-member row(s) before any writes..." -f $rows.Count) -ForegroundColor Cyan
     $preflight = New-Object System.Collections.Generic.List[object]
     $seen = @{}
+    $authorityCache = @{}
+    $memberCache = @{}
+    $resolvedGroups = @{}
     $rowNumber = 1
     foreach ($row in $rows) {
         $rowNumber++
@@ -7693,7 +8745,19 @@ function Invoke-BulkExchangeGroupMemberImport {
 
         try {
             $action = ConvertTo-BulkAction -Value $actionInput
-            $target = Resolve-ExchangeCsvRecipient -Identity $targetInput -AllowedRecipientTypes @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup') -OperationLabel 'group-member target' -AsTarget
+            if (-not $resolvedGroups.ContainsKey($targetInput)) {
+                try {
+                    $group = Resolve-ExchangeCsvRecipient -Identity $targetInput -AllowedRecipientTypes @('MailUniversalDistributionGroup', 'MailUniversalSecurityGroup') `
+                        -OperationLabel 'group-member target' -AsTarget -GroupAuthorityCache $authorityCache
+                    $resolvedGroups[$targetInput] = @{ Target = $group; Error = $null }
+                }
+                catch {
+                    if (Test-ToolkitNavigationException $_) { throw }
+                    $resolvedGroups[$targetInput] = @{ Target = $null; Error = $_ }
+                }
+            }
+            if ($resolvedGroups[$targetInput].Error) { throw $resolvedGroups[$targetInput].Error }
+            $target = $resolvedGroups[$targetInput].Target
             $subject = Resolve-ExchangeCsvRecipient -Identity $subjectInput -AllowedRecipientTypes @('UserMailbox', 'MailUser', 'GuestMailUser', 'RemoteUserMailbox', 'MailUniversalDistributionGroup', 'MailUniversalSecurityGroup') -OperationLabel 'group membership'
             if (Test-ExchangeRecipientMatch -Left $target -Right $subject) {
                 throw 'A group cannot be a member of itself.'
@@ -7705,13 +8769,7 @@ function Invoke-BulkExchangeGroupMemberImport {
             }
             $seen[$pairKey] = $rowNumber
 
-            if ($action -eq 'Add' -and (Test-StaticMailEnabledGroupType -RecipientType $subject.Type)) {
-                if (Test-ExchangeNestedGroupContainsRecipient -RootGroup $subject -Recipient $target) {
-                    throw 'This addition would create a circular nested-group relationship.'
-                }
-            }
-
-            $present = Test-AssignmentState -Target $target -Subject $subject -Permission 'Member'
+            $present = Test-BulkMemberPresent -Snapshot (Get-BulkGroupMemberSnapshot -Group $target -Cache $memberCache) -Subject $subject
             $currentState = if ($present) { 'Present' } else { 'Absent' }
             $desiredPresent = ($action -eq 'Add')
             $plannedChange = if ($present -eq $desiredPresent) { 'NoChange' } else { $action }
@@ -7742,7 +8800,7 @@ function Invoke-BulkExchangeGroupMemberImport {
     }
 
     try {
-        if (Test-BulkProposedGroupCycle -Rows $preflight) {
+        if (Test-BulkProposedGroupCycle -Rows $preflight -MemberCache $memberCache) {
             $cycleRow = @($preflight | Where-Object { $_.Status -eq 'Ready' -and $_.Action -eq 'Add' -and (Test-StaticMailEnabledGroupType -RecipientType $_.SubjectType) }) | Select-Object -First 1
             if ($cycleRow) {
                 $cycleRow.Status = 'Failed'
@@ -7758,6 +8816,7 @@ function Invoke-BulkExchangeGroupMemberImport {
         }
     }
 
+    $authorityCache = $memberCache = $resolvedGroups = $null
     $preflightPath = Show-BulkExchangePreflight -Rows $preflight -Prefix 'ExchangeGroupMembers'
     if ($BulkPreviewOnly) {
         Write-Host "Preview only. No tenant changes were made. Review: $preflightPath"
@@ -7774,31 +8833,13 @@ function Invoke-BulkExchangeGroupMemberImport {
         return
     }
     $stopOnFailure = Confirm-Action -Prompt 'Stop on the first execution failure?' -Default 'Yes'
-
-    $results = New-Object System.Collections.Generic.List[object]
-    foreach ($item in $preflight) {
-        $result = 'Success'
-        $verified = $true
-        $message = ''
-        try {
-            $result = Set-ExchangeGroupMemberSafe -Target $item.TargetObject -Subject $item.SubjectObject -Present ($item.Action -eq 'Add')
-            $verified = $result -in @('Success', 'SuccessAfterVerification', 'NoChange')
-            if ($result -eq 'PendingPropagation') { $message = 'Write accepted; verification is still pending.' }
-        }
-        catch {
-            $result = 'Failed'
-            $verified = $false
-            $message = Get-ExceptionText -ErrorRecord $_
-        }
-        $results.Add([pscustomobject]@{
-            RowNumber = $item.RowNumber; TargetGroup = $item.TargetIdentity; MemberIdentity = $item.SubjectIdentity
-            Action = $item.Action; Result = $result; Verified = $verified; Message = $message
-        })
-        if ($result -eq 'Failed' -and $stopOnFailure) { break }
-    }
-
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
+    $results = @(Invoke-BulkExchangeGroupApply -Batch $batch -Rows $preflight -Step 'Member' -StopOnFailure $stopOnFailure)
+    Export-ToolkitBatch $batch
     $resultPath = Export-BulkExchangeRows -Rows $results -Prefix 'ExchangeGroupMembers-Results'
     $results | Format-Table -AutoSize -Wrap | Out-Host
+    $results | Group-Object Result | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk group-member processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkExchangeGroupOwnerImport {
@@ -7908,33 +8949,16 @@ function Invoke-BulkExchangeGroupOwnerImport {
         return
     }
     $stopOnFailure = Confirm-Action -Prompt 'Stop on the first execution failure?' -Default 'Yes'
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
 
     # Additions run first so a batch that replaces the final owner remains valid.
     $executionRows = @($preflight | Sort-Object @{ Expression = { if ($_.Action -eq 'Add') { 0 } else { 1 } } }, RowNumber)
-    $results = New-Object System.Collections.Generic.List[object]
-    foreach ($item in $executionRows) {
-        $result = 'Success'
-        $verified = $true
-        $message = ''
-        try {
-            $result = Set-ExchangeGroupOwnerSafe -Target $item.TargetObject -Subject $item.SubjectObject -Present ($item.Action -eq 'Add')
-            $verified = $result -in @('Success', 'SuccessAfterVerification', 'NoChange')
-            if ($result -eq 'PendingPropagation') { $message = 'Write accepted; verification is still pending.' }
-        }
-        catch {
-            $result = 'Failed'
-            $verified = $false
-            $message = Get-ExceptionText -ErrorRecord $_
-        }
-        $results.Add([pscustomobject]@{
-            RowNumber = $item.RowNumber; TargetGroup = $item.TargetIdentity; OwnerIdentity = $item.SubjectIdentity
-            Action = $item.Action; Result = $result; Verified = $verified; Message = $message
-        })
-        if ($result -eq 'Failed' -and $stopOnFailure) { break }
-    }
-
+    $results = @(Invoke-BulkExchangeGroupApply -Batch $batch -Rows $executionRows -Step 'Owner' -StopOnFailure $stopOnFailure)
+    Export-ToolkitBatch $batch
     $resultPath = Export-BulkExchangeRows -Rows ($results | Sort-Object RowNumber) -Prefix 'ExchangeGroupOwners-Results'
     $results | Sort-Object RowNumber | Format-Table -AutoSize -Wrap | Out-Host
+    $results | Group-Object Result | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk group-owner processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkExchangeMailboxDelegateImport {
@@ -7985,7 +9009,7 @@ function Invoke-BulkExchangeMailboxDelegateImport {
             $seen[$pairKey] = $rowNumber
 
             $desiredPresent = ($action -eq 'Add')
-            $permissionStates = Get-TargetedMailboxPermissionStates -Target $target -Subject $subject -Permissions $permissions
+            $permissionStates = Get-TargetedMailboxPermissionStates -Target $target -Subject $subject -Permissions $permissions -StrictRead
             foreach ($permission in $permissions) {
                 $present = [bool]$permissionStates[$permission]
                 $currentStates += ('{0}={1}' -f $permission, $(if ($present) { 'Present' } else { 'Absent' }))
@@ -8040,44 +9064,44 @@ function Invoke-BulkExchangeMailboxDelegateImport {
         return
     }
     $stopOnFailure = Confirm-Action -Prompt 'Stop on the first execution failure?' -Default 'Yes'
+    $batch = New-ToolkitBatch
+    if (-not $batch) { return }
 
     $results = New-Object System.Collections.Generic.List[object]
+    $stopped = $false
     foreach ($item in $preflight) {
-        $result = 'Success'
-        $verified = $true
-        $messages = @()
-        try {
-            $permissionResults = @(Set-MailboxPermissionsSafe -Target $item.TargetObject -Subject $item.SubjectObject -Permissions @($item.PermissionList) -Present ($item.Action -eq 'Add') -AutoMapping $item.AutoMappingValue)
-            $failedResults = @($permissionResults | Where-Object { $_.Result -eq 'Failed' })
-            $pendingResults = @($permissionResults | Where-Object { $_.Result -eq 'PendingPropagation' })
-            if ($failedResults.Count -gt 0) {
-                $result = 'Failed'
-                $verified = $false
-            }
-            elseif ($pendingResults.Count -gt 0) {
-                $result = 'PendingPropagation'
-                $verified = $false
-            }
-            $messages = @($permissionResults | Where-Object { $_.Message } | ForEach-Object {
-                '{0}: {1}' -f $_.Permission, $_.Message
+        $present = $item.Action -eq 'Add'
+        $requested = if ($present) { 'Present' } else { 'Absent' }
+        $action = if ($present) { 'GrantPermission' } else { 'RevokePermission' }
+        if ($stopped) {
+            $steps = @(foreach ($permission in $item.PermissionList) {
+                New-ExchangeChangeOutcome $permission $null $requested $null $null 'NotAttempted' 'Stopped after a previous row.'
             })
         }
-        catch {
-            $result = 'Failed'
-            $verified = $false
-            $messages += Get-ExceptionText -ErrorRecord $_
+        else {
+            $steps = @(Set-MailboxPermissionsSafe -Target $item.TargetObject -Subject $item.SubjectObject -Permissions @($item.PermissionList) `
+                -Present $present -AutoMapping $item.AutoMappingValue -DeferAudit)
         }
-        if ($verified -and $item.PlannedChange -notmatch '=Add|=Remove') { $result = 'NoChange' }
-        $results.Add([pscustomobject]@{
+        foreach ($step in $steps) {
+            $extra = if ($step.Step -eq 'FullAccess' -and $present) { "RequestedAutoMapping=$($item.AutoMappingValue);AutoMappingVerified=False" }
+            Add-ToolkitBatchStep -Batch $batch -RowNumber $item.RowNumber -Operation 'ExchangeMailboxDelegates' -Step $step.Step `
+                -Target $item.TargetObject -Subject $item.SubjectObject -Outcome $step -AuditAction $action -Extra $extra
+        }
+        $rowOutcome = Get-ExchangeChangeAggregate -Steps $steps
+        $messages = @($steps | ForEach-Object { '{0}: {1} {2}' -f $_.Step, $_.Result, (Protect-EvidenceError $_.Reason) })
+        $results.Add([pscustomobject][ordered]@{
             RowNumber = $item.RowNumber; TargetMailbox = $item.TargetIdentity; UserIdentity = $item.SubjectIdentity
             Action = $item.Action; Permissions = $item.Permissions; AutoMapping = $item.AutoMapping
-            Result = $result; Verified = $verified; Message = ($messages -join ' | ')
+            Result = $rowOutcome.Result; Verified = $rowOutcome.Verified; Message = ($messages -join ' | ')
+            BatchId = $batch.Id; CorrelationIds = $steps.CorrelationId -join ';'
         })
-        if ($result -eq 'Failed' -and $stopOnFailure) { break }
+        if ($stopOnFailure -and @($steps | Where-Object { $_.Result -in @('Failed','VerificationFailed') }).Count) { $stopped = $true }
     }
 
+    Export-ToolkitBatch $batch
     $resultPath = Export-BulkExchangeRows -Rows $results -Prefix 'ExchangeMailboxDelegates-Results'
     $results | Format-Table -AutoSize -Wrap | Out-Host
+    $results | Group-Object Result | Format-Table Name,Count -AutoSize | Out-Host
     Write-Host ("Bulk mailbox-delegate processing finished. Results: {0}" -f $resultPath) -ForegroundColor Green
 }
 function Invoke-BulkExchangeOperationsMenu {
@@ -8091,6 +9115,7 @@ function Invoke-BulkExchangeOperationsMenu {
         Write-Host ''
         Write-Host 'Mailboxes'
         Write-Host '[3] Import mailbox delegate changes from CSV'
+        Write-Host '[4] Recheck previous batch (read-only)'
         Write-Host ''
         Show-ToolkitNavigationOptions -Service Exchange -BackLabel 'Exchange Online administration'
 
@@ -8099,9 +9124,10 @@ function Invoke-BulkExchangeOperationsMenu {
                 '1' { Invoke-BulkExchangeGroupMemberImport }
                 '2' { Invoke-BulkExchangeGroupOwnerImport }
                 '3' { Invoke-BulkExchangeMailboxDelegateImport }
+                '4' { Invoke-ToolkitBatchRecheckMenu }
                 '0' { return }
                 '00' { Invoke-ToolkitNavigation -Destination ExchangeHome }
-                default { Write-Warning 'Enter a number from 0 through 3.' }
+                default { Write-Warning 'Enter a number from 0 through 4.' }
             }
         }
         catch {
@@ -8214,6 +9240,8 @@ function Invoke-ExchangeAdministrationMenu {
         Write-Host '[4] Message trace'
         Write-Host '[5] Mail-flow diagnostics'
         Write-Host '[6] Effective group recipients'
+        Write-Host '[8] Investigate group delivery'
+        Write-Host '[9] Room and equipment inspector'
         Write-Host ''
         Write-Host 'Cached service data'
         Write-Host '[7] Force refresh Exchange recipient directory'
@@ -8229,9 +9257,11 @@ function Invoke-ExchangeAdministrationMenu {
                 '5' { Invoke-MailFlowDiagnosticsMenu }
                 '6' { Invoke-ExchangeGroupExpansionMenu }
                 '7' { Invoke-ManualExchangeRecipientDirectoryRefresh }
+                '8' { Invoke-ExchangeGroupDeliveryInvestigation }
+                '9' { Invoke-ExchangeResourceInspector }
                 '0' { return }
                 '00' { continue }
-                default { Write-Warning 'Enter a number from 0 through 7.' }
+                default { Write-Warning 'Enter a number from 0 through 9.' }
             }
         }
         catch {
@@ -8301,7 +9331,8 @@ function Start-M365ExchangeAdmin {
     Write-Host 'Preparing Exchange Online administration...' -ForegroundColor Cyan
     if (-not (Initialize-ExchangeModule)) { return }
     Connect-ExchangeService
-    if (-not (Initialize-StandaloneExchangeDirectory)) { return }
+    if ($QuickLookup -and -not $RefreshCache) { Write-Host 'Quick lookup: full recipient directory deferred until a directory search or report needs it.' }
+    elseif (-not (Initialize-StandaloneExchangeDirectory)) { return }
     Invoke-ExchangeAdministrationMenu
     Write-Host ''
     Write-Host ("Exchange Online session finished. Audit log: {0}" -f $script:AuditPath) -ForegroundColor Green
